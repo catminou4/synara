@@ -273,7 +273,7 @@ import { ServerLifecycleEvents } from "./serverLifecycleEvents";
 import { ServerRuntimeStartup } from "./serverRuntimeStartup";
 import { KeepAwakeService } from "./keepAwake";
 import { ServerSettingsService } from "./serverSettings";
-import { isLoopbackHost } from "./startupAccess";
+import { isLoopbackHost, isWildcardHost } from "./startupAccess";
 import { TerminalManager } from "./terminal/Services/Manager";
 import { TerminalThreadTitleTracker } from "./terminal/terminalThreadTitleTracker";
 import { resolveOutOfRootFileReference } from "./workspace/outOfRootFileReference";
@@ -4209,7 +4209,10 @@ export function authenticateRpcWebSocketUpgrade(input: {
     if (
       !remoteBillingEnforced &&
       (!requiresWebSocketAuthentication(input.config) ||
-        (isLoopbackHost(input.config.host) &&
+        // Fork: a wildcard bind still serves the local desktop console. The
+        // per-boot auth token is only known to processes on this machine, so
+        // presenting it remains proof of the local console user.
+        ((isLoopbackHost(input.config.host) || isWildcardHost(input.config.host)) &&
           !input.config.publicUrl &&
           input.legacyToken === input.config.authToken))
     )

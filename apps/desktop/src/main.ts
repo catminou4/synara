@@ -1095,8 +1095,26 @@ function cancelBackendReadinessWait(): void {
   backendReadinessAbortController = null;
 }
 
+// Fork: prefer a stable backend port (SYNARA_FIXED_PORT, default 54516) so the
+// announced LAN endpoint survives app restarts; fall back to an ephemeral port
+// when the preferred one is taken.
+async function reservePreferredBackendPort(): Promise<number> {
+  const preferred = Number(process.env.SYNARA_FIXED_PORT ?? "54516");
+  if (Number.isInteger(preferred) && preferred > 1024 && preferred < 65536) {
+    const available = await new Promise<boolean>((resolve) => {
+      const probe = Net.createServer();
+      probe.once("error", () => resolve(false));
+      probe.listen(preferred, () => {
+        probe.close(() => resolve(true));
+      });
+    });
+    if (available) return preferred;
+  }
+  return reserveLoopbackPort();
+}
+
 async function reserveBackendEndpoint(reason: string): Promise<void> {
-  backendPort = await reserveLoopbackPort();
+  backendPort = await reservePreferredBackendPort();
   backendHttpUrl = `http://127.0.0.1:${backendPort}`;
   backendWsUrl = `ws://127.0.0.1:${backendPort}/?token=${encodeURIComponent(backendAuthToken)}`;
   process.env.SYNARA_DESKTOP_WS_URL = backendWsUrl;

@@ -443,12 +443,33 @@ export async function resolveLanEndpoints(
   const endpoints: AccountHostEndpoint[] = [];
   if (host && !isWildcardHost(host) && !isLoopbackHost(host) && typeof state.origin === "string") {
     endpoints.push({ url: state.origin, transport: "lan" });
+  } else if (
+    host &&
+    isWildcardHost(host) &&
+    typeof state.port === "number" &&
+    Number.isInteger(state.port)
+  ) {
+    // Fork: a wildcard bind still serves LAN clients on the primary interface,
+    // so advertise its IPv4 address instead of yielding no endpoint.
+    const lanIp = primaryLanIPv4();
+    if (lanIp) endpoints.push({ url: `http://${lanIp}:${state.port}`, transport: "lan" });
   }
   if (typeof state.port === "number" && Number.isInteger(state.port)) {
     const tailscale = await resolveTailscaleEndpoint(state.port);
     if (tailscale) endpoints.push(tailscale);
   }
   return endpoints;
+}
+
+function primaryLanIPv4(): string | undefined {
+  const interfaces = OS.networkInterfaces();
+  const names = ["en0", ...Object.keys(interfaces).filter((name) => name !== "en0")];
+  for (const name of names) {
+    for (const info of interfaces[name] ?? []) {
+      if (info.family === "IPv4" && !info.internal) return info.address;
+    }
+  }
+  return undefined;
 }
 
 function describeError(error: unknown): string {

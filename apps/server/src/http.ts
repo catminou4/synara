@@ -81,7 +81,7 @@ import { getEnabledProviderAdapter } from "./provider/enabledProviderAdapter";
 import { threadArchiveChunks, threadArchiveFileName } from "./orchestration/exportThreadArchive";
 import type { ServerReadiness } from "./server/readiness";
 import { ServerSettingsService } from "./serverSettings";
-import { isLoopbackHost } from "./startupAccess";
+import { isLoopbackHost, isWildcardHost } from "./startupAccess";
 import { decideWithBillingPolicy, isTrustedLocalServerToken } from "./auth/remoteAccess";
 import { RemoteSessionRegistryService } from "./remoteSessions/sessionRegistry";
 import {
@@ -427,7 +427,10 @@ export function isLegacyTokenAuthorized(input: {
 }): boolean {
   if (input.remoteBillingEnforced)
     return isTrustedLocalServerToken(input.config, input.url.searchParams.get("token"));
-  if (!isLoopbackHost(input.config.host) || input.config.publicUrl) {
+  if (
+    !(isLoopbackHost(input.config.host) || isWildcardHost(input.config.host)) ||
+    input.config.publicUrl
+  ) {
     return false;
   }
   const legacyToken = input.url.searchParams.get("token");
