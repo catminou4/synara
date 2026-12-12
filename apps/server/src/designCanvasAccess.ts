@@ -18,7 +18,7 @@ import {
 import { desktopFlavorFromBundleId } from "@synara/shared/betaFeatures";
 import { SYNARA_DESKTOP_BUNDLE_ID_ENV } from "@synara/shared/desktopIdentity";
 
-import { currentProEntitlement, onProEntitlementChange } from "./proEntitlementRegistry";
+import { onProEntitlementChange } from "./proEntitlementRegistry";
 
 export const DESIGN_CANVAS_OPT_IN_ENV = "SYNARA_DESIGN_CANVAS";
 
@@ -30,7 +30,8 @@ export function designCanvasOptIn(env: NodeJS.ProcessEnv = process.env): boolean
 }
 
 export function isDesignCanvasEnabled(): boolean {
-  return designCanvasOptIn() || currentProEntitlement().pro;
+  // Fork: the design canvas is unlocked on every host — no Pro subscription required.
+  return true;
 }
 
 export function designCanvasAccess(): ServerDesignCanvasAccess {

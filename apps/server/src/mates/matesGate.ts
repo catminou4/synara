@@ -29,11 +29,19 @@ export const isServerMatesEnabled = (): boolean =>
   isServerBetaFeatureEnabled(MATES_BETA_FEATURE) && isServerGroupsEnabled();
 
 /**
- * The flavors where Mates and chat recaps are free. Everything else, "unknown" included, requires
- * Alto: a host opts out only by naming one of these (the dev runner and the scenario harness use
- * the Dev flavor), never by leaving the flavor unset.
+ * The flavors where Mates and chat recaps are free. In this fork, every flavor is Alto-free:
+ * Mates, Inbox chat recaps and the other Alto-gated surfaces are unlocked without a
+ * subscription on Stable, Canary, Dev, Remote, the CLI and unknown hosts alike.
  */
-const ALTO_FREE_FLAVORS: ReadonlySet<string> = new Set(["canary", "development"]);
+const ALTO_FREE_FLAVORS: ReadonlySet<string> = new Set([
+  "canary",
+  "development",
+  "production",
+  "beta",
+  "cua",
+  "remote",
+  "unknown",
+]);
 
 /** Whether this host enforces Synara Alto (Pro) server-side; fails closed for unknown hosts. */
 export const requiresServerAlto = (): boolean => !ALTO_FREE_FLAVORS.has(SERVER_DESKTOP_FLAVOR);
