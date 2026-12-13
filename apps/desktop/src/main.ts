@@ -447,7 +447,7 @@ const desktopFlavor = resolveSynaraDesktopRuntimeFlavor({
 try {
   if (!process.env.SYNARA_ACCOUNT_URL?.trim()) {
     const url = FS.readFileSync(
-      Path.join(OS.homedir(), "Documents/Synara/tunnel-url.txt"),
+      Path.join(OS.homedir(), ".synara-infra/tunnel-url.txt"),
       "utf8",
     ).trim();
     if (url.startsWith("https://")) process.env.SYNARA_ACCOUNT_URL = url;
