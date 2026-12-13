@@ -440,6 +440,25 @@ const desktopFlavor = resolveSynaraDesktopRuntimeFlavor({
   requestedFlavor: process.env.SYNARA_DESKTOP_FLAVOR,
   allowDevelopmentOverride: isSourceDesktopBuild,
 });
+// Fork: enable self-hosted remote access by default on this machine, however
+// the app is launched (Finder, Dock, alias or script). The account URL comes
+// from the infrastructure state file written by start-synara.sh; explicit
+// environment variables always win over these defaults.
+try {
+  if (!process.env.SYNARA_ACCOUNT_URL?.trim()) {
+    const url = FS.readFileSync(
+      Path.join(OS.homedir(), "Documents/Synara/tunnel-url.txt"),
+      "utf8",
+    ).trim();
+    if (url.startsWith("https://")) process.env.SYNARA_ACCOUNT_URL = url;
+  }
+} catch {
+  // The state file does not exist yet — remote pairing stays disabled until it does.
+}
+process.env.SYNARA_REMOTE_CONNECTIONS ??= "1";
+process.env.SYNARA_HOST ??= "0.0.0.0";
+process.env.SYNARA_ALLOW_INSECURE_REMOTE ??= "1";
+
 const desktopIdentity = isSourceDesktopBuild
   ? synaraSourceDesktopIdentity(synaraDesktopIdentity(desktopFlavor))
   : synaraDesktopIdentity(desktopFlavor);
