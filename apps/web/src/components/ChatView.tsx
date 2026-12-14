@@ -84,6 +84,7 @@ import {
 import { executionNamespace, readExecutionContext } from "~/lib/hosts/executionContext";
 import { SINGLE_CHAT_PANE_SCOPE_ID } from "~/lib/chatPaneScope";
 import { flashMessageRow } from "~/lib/flashMessageRow";
+import { useMatesStore } from "~/mates/matesStore";
 import { formatComposerMentionToken } from "~/lib/composerMentions";
 import {
   GIT_WORKING_TREE_DIFF_LIVE_REFETCH_INTERVAL_MS,
@@ -312,6 +313,7 @@ import {
   resolveEnvironmentPanelPreferenceUpdate,
   resolveEnvironmentPanelVisible,
   resolveGitRepoUiState,
+  resolveMateFollowUpMode,
   resolveSettledThreadBranchMismatch,
   resolveThreadArtifactWorkspaceRoot,
   resolveThreadDetailHydration,
@@ -447,7 +449,17 @@ import {
   shouldShowCoordinatorSuggestions,
   visibleCoordinatorSuggestionChips,
 } from "./chat/project/coordinatorSuggestions.logic";
-import { ProjectPanel } from "./chat/project/ProjectPanel";
+const LazyProjectPanel = lazy(() =>
+  import("./chat/project/ProjectPanel").then((module) => ({ default: module.ProjectPanel })),
+);
+function ProjectPanel(props: React.ComponentProps<typeof LazyProjectPanel>) {
+  return (
+    <Suspense fallback={null}>
+      <LazyProjectPanel {...props} />
+    </Suspense>
+  );
+}
+
 const LibraryPanel = lazy(() =>
   import("./chat/group/LibraryPanel").then((module) => ({
     default: module.LibraryPanel,
@@ -555,6 +567,8 @@ const ThreadTerminalDrawer = lazy(() => import("./ThreadTerminalDrawer"));
 
 const EMPTY_ACTIVITIES: OrchestrationThreadActivity[] = [];
 const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_THREAD_SOURCES = [] as const;
+const selectNoThreadSources = () => EMPTY_THREAD_SOURCES;
 const EMPTY_PINNED_MESSAGES: readonly PinnedMessage[] = [];
 const EMPTY_GOAL_ACHIEVEMENTS: readonly ThreadGoalAchievement[] = [];
 const EMPTY_PINNED_TEXT: ReadonlyMap<MessageId, string> = new Map();
@@ -893,16 +907,9 @@ export default function ChatView({
   const markWorkflowRunPaused = useWorkflowRunUiStore((store) => store.markPaused);
   const markWorkflowRunDismissed = useWorkflowRunUiStore((store) => store.markDismissed);
   const serverThread = useStore(useMemo(() => createThreadSelector(threadId), [threadId]));
-  const sourceThreadSidechats = useStore(
-    useMemo(() => createSidechatSummariesForSourceSelector(threadId), [threadId]),
-  );
   const threadDetailSyncState = useStore((state) =>
     threadId ? (state.threadDetailSyncById?.[threadId] ?? null) : null,
   );
-  const composerThreadSummaries = useStore(
-    useMemo(() => createComposerThreadMentionSourcesSelector(), []),
-  );
-  const composerThreadProjects = useStore((state) => state.projects);
   const crossTaskSourceThreadId =
     serverThread?.creationSource && serverThread.sourceThreadId
       ? serverThread.sourceThreadId
@@ -1390,12 +1397,14 @@ export default function ChatView({
   const isChatProject = isContainerLandingProject;
   const activeProjectScripts =
     activeProject?.kind === "project" ? activeProject.scripts : undefined;
-  const threadLineageThreads = useStore(
-    useMemo(() => createThreadLineageSelector(activeThread?.id ?? null), [activeThread?.id]),
-  );
   // Read once here so the memo depends on the two fields it uses instead of the thread
   // object, whose identity changes with every streamed token (and re-rendered the header).
   const activeThreadParentId = activeThread?.parentThreadId ?? null;
+  // Only child threads need ancestor activities for their breadcrumbs and title.
+  const lineageThreadId = activeThreadParentId ? activeThreadId : null;
+  const threadLineageThreads = useStore(
+    useMemo(() => createThreadLineageSelector(lineageThreadId), [lineageThreadId]),
+  );
   const threadBreadcrumbs = useMemo(
     () =>
       buildThreadBreadcrumbs(
@@ -1602,8 +1611,8 @@ export default function ChatView({
     activeThread && coordinatorThreadIds.has(activeThread.id),
   );
   // A mate changes engine only while its chat is idle (the same rule its send applies below
-  // with this client's busy and pending state): a follow-up during a turn steers that turn,
-  // which a switch of provider would restart.
+  // with this client's busy and pending state): a follow-up during a turn steers that turn (or
+  // waits in the queue for it), which a switch of provider would restart.
   const mateEngineSwitchable =
     mateEngine != null &&
     activeThread != null &&
@@ -2044,7 +2053,7 @@ export default function ChatView({
     setComposerDraftPrompt,
   });
   const {
-    automationProjects,
+    automationProjects: threadProjects,
     automationThreads,
     automationData,
     automationDraftForm,
@@ -2074,9 +2083,9 @@ export default function ChatView({
     isWorking ||
     pendingApprovals.length > 0 ||
     pendingUserInputs.length > 0;
-  const hasStreamingAssistantText =
-    activeThread?.messages.some((message) => message.role === "assistant" && message.streaming) ??
-    false;
+  const hasStreamingAssistantText = Boolean(
+    activeThread?.messages.findLast((message) => message.role === "assistant" && message.streaming),
+  );
   const activeTurnLayoutLive = isWorking || !latestTurnSettled;
   const [keepSettledActiveTurnLayout, setKeepSettledActiveTurnLayout] = useState(false);
   const previousActiveTurnLayoutLiveRef = useRef(activeTurnLayoutLive);
@@ -2196,8 +2205,8 @@ export default function ChatView({
   // so the worker reads as part of that group rather than "another thread".
   const crossTaskOriginGroupName =
     crossTaskSourceThreadId && coordinatorThreadIds.has(crossTaskSourceThreadId)
-      ? (composerThreadProjects.find((project) => project.id === crossTaskSourceThread?.projectId)
-          ?.name ?? null)
+      ? (threadProjects.find((project) => project.id === crossTaskSourceThread?.projectId)?.name ??
+        null)
       : null;
   // A subagent's own thread says whose subagent it is (the launching agent:
   // the main thread, or for a nested one the subagent that launched it), its
@@ -2210,13 +2219,13 @@ export default function ChatView({
       ? resolveSubagentPresentationForThread({ thread: crossTaskSourceThread }).primaryLabel
       : crossTaskSourceThread.title
     : null;
-  const subagentStartedAt =
-    (subagentThreadRunRow?.startedAtMs != null
+  const subagentStartedAt = !subagentParentThreadId
+    ? null
+    : subagentThreadRunRow?.startedAtMs != null
       ? new Date(subagentThreadRunRow.startedAtMs).toISOString()
-      : null) ??
-    serverThread?.messages.find((message) => message.dispatchOrigin === "agent")?.createdAt ??
-    serverThread?.createdAt ??
-    null;
+      : (serverThread?.messages.find((message) => message.dispatchOrigin === "agent")?.createdAt ??
+        serverThread?.createdAt ??
+        null);
   const subagentStatusKind = serverThread?.parentThreadId
     ? subagentThreadRunRow
       ? subagentRunPhaseStatusKind(subagentThreadRunRow.phase)
@@ -2390,13 +2399,13 @@ export default function ChatView({
     [pinnedMessages],
   );
   const pinnedMessageTextById = useMemo(() => {
-    if (pinnedMessageIds.size === 0) return EMPTY_PINNED_TEXT;
+    if (!environmentEnabled || pinnedMessageIds.size === 0) return EMPTY_PINNED_TEXT;
     const textById = new Map<MessageId, string>();
     for (const message of timelineMessages) {
       if (pinnedMessageIds.has(message.id)) textById.set(message.id, message.text);
     }
     return textById;
-  }, [pinnedMessageIds, timelineMessages]);
+  }, [environmentEnabled, pinnedMessageIds, timelineMessages]);
   const {
     handleTogglePinMessage,
     handleTogglePinnedMessageDone,
@@ -2466,6 +2475,16 @@ export default function ChatView({
     void retryThreadDetailSync(threadId).catch(() => undefined);
   }, [threadId]);
   const activeThreadIsSidechat = Boolean(activeThread && isSidechatThread(activeThread));
+  const showSourceSidechats = environmentEnabled && !activeThreadIsSidechat;
+  const sourceThreadSidechats = useStore(
+    useMemo(
+      () =>
+        showSourceSidechats
+          ? createSidechatSummariesForSourceSelector(threadId)
+          : selectNoThreadSources,
+      [showSourceSidechats, threadId],
+    ),
+  );
   // Stable identity: this element is forwarded to the memoized MessagesTimeline, so
   // building it inline in JSX would defeat its `memo()` on every keystroke.
   const transcriptEmptyStateContent = useMemo((): ReactNode => {
@@ -2780,6 +2799,19 @@ export default function ChatView({
         : [],
     [connectorsMentionable, connectorsQuery.data],
   );
+  // A sidebar update can touch thousands of mention candidates. Subscribe only
+  // while the @ menu needs them and read a fresh snapshot for drag and drop.
+  const mentionMenuActive = effectiveComposerTriggerKind === "mention";
+  const composerThreadSummaries = useStore(
+    useMemo(
+      () =>
+        mentionMenuActive ? createComposerThreadMentionSourcesSelector() : selectNoThreadSources,
+      [mentionMenuActive],
+    ),
+  );
+  const composerMates = useMatesStore((state) =>
+    mentionMenuActive && state.status === "ready" ? state.data.mates : null,
+  );
   const normalComposerMenuItems = useComposerCommandMenuItems({
     composerTrigger: effectiveComposerTrigger,
     provider: selectedProvider,
@@ -2803,10 +2835,11 @@ export default function ChatView({
     dynamicAgents,
     threadMentionSources: {
       threads: composerThreadSummaries,
-      projects: composerThreadProjects,
+      projects: threadProjects,
       currentThreadId: threadId,
     },
     connectors: mentionableConnectors,
+    mates: composerMates,
   });
   const composerMenuItems = useMemo(() => {
     if (composerCommandPicker === "fork-target") {
@@ -4589,9 +4622,10 @@ export default function ChatView({
     disabled: isSidechatExpired,
     currentThreadId: threadId,
     onDropThread: (droppedThreadId) => {
+      const state = useStore.getState();
       const mention = resolveThreadMentionForThreadId({
-        threads: composerThreadSummaries,
-        projects: composerThreadProjects,
+        threads: createComposerThreadMentionSourcesSelector()(state),
+        projects: state.projects,
         currentThreadId: threadId,
         threadId: droppedThreadId,
       });
@@ -4943,6 +4977,12 @@ export default function ChatView({
     },
   );
 
+  // The live session's engine decides (a steer goes to it), else the thread's.
+  const mateFollowUpMode = isMateChat
+    ? resolveMateFollowUpMode(
+        activeThread?.session?.provider ?? activeThread?.modelSelection.provider ?? "",
+      )
+    : null;
   const composerReplyQuoteRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     composerReplyQuoteRef.current = composerReply?.quote ?? null;
@@ -4951,8 +4991,9 @@ export default function ChatView({
     threadId,
     composerReplyQuoteRef,
     hasLiveTurn,
-    // A mate's chat has no queue: what is sent while it works steers the running turn.
-    steerFollowUps: isMateChat,
+    // A mate's chat: what is sent while it works steers the running turn, or waits in the
+    // queue on an engine whose steer would restart it (Cursor).
+    ...(mateFollowUpMode ? { mateFollowUpMode } : {}),
     canSendWithProviderHandoff,
     prepareProviderHandoffForSend,
     lateComposerSendHandlersRef,
@@ -5140,6 +5181,12 @@ export default function ChatView({
   const onResumeFromComposer = useCallback(() => {
     void onResumeTurn();
   }, [onResumeTurn]);
+  // Provider checks on a cold first send can take seconds before local dispatch starts.
+  // Signal only the mate transcript. Turn state and the composer's send gates stay unchanged.
+  const [submittingMateThread, setSubmittingMateThread] = useState<ThreadId | null>(null);
+  const canStartMateSubmission = useStableCallback(
+    () => isMateChat && !hasPendingThreadWork && !sendPreflightInFlightRef.current,
+  );
   const onSend = useCallback(
     async (...args: Parameters<typeof submitComposerTurn>) => {
       if (isNativeSubagentMessagingUnavailable) {
@@ -5153,7 +5200,14 @@ export default function ChatView({
       // Keep the choice captured for this send: later picker changes belong to the
       // next message. Automatic queue drains must not acknowledge a new draft choice.
       const switchKeyForSend = claudeSwitchKey;
-      const accepted = await submitComposerTurn(...args);
+      const startMate = args[2] === undefined && canStartMateSubmission();
+      if (startMate) setSubmittingMateThread(threadId);
+      const submission = submitComposerTurn(...args);
+      const accepted = await (startMate
+        ? submission.finally(() => {
+            setSubmittingMateThread((current) => (current === threadId ? null : current));
+          })
+        : submission);
       if (accepted && switchKeyForSend !== null && args[2] === undefined) {
         setSubmittedClaudeSwitchKey(switchKeyForSend);
       }
@@ -5162,12 +5216,14 @@ export default function ChatView({
       return accepted;
     },
     [
+      canStartMateSubmission,
       claudeSwitchKey,
       composerReply,
       isNativeSubagentMessagingUnavailable,
       onResumeTurn,
       showComposerResume,
       submitComposerTurn,
+      threadId,
     ],
   );
   const showClaudeModelSwitchNote =
@@ -5519,7 +5575,6 @@ export default function ChatView({
     selectedProvider,
     currentProviderModelOptions,
     selectedModelSelection,
-    environmentMode: envMode ?? null,
     runtimeMode,
     interactionMode,
     threadId,
@@ -6433,6 +6488,7 @@ export default function ChatView({
     activeProviderInstanceId: quotaInstanceId,
     rateLimitStatus: enabledRateLimitStatus,
     checkpointBaselineUnavailable:
+      environmentEnabled &&
       Boolean(activeLatestTurnId) &&
       (activeThread.turnDiffSummaries.some(
         (summary) => summary.turnId === activeLatestTurnId && summary.status === "missing",
@@ -7178,7 +7234,8 @@ export default function ChatView({
                     onInterrupt: onInterruptFromStopControl,
                     onImplementInNewThread: onImplementPlanInNewThread,
                     // A mate's chat: one round button, Send while there are words (they steer
-                    // the running turn), else Stop while it works; never Resume.
+                    // the running turn, or queue on Cursor), else Stop while it works; never
+                    // Resume.
                     ...(isMateChat ? { sendsWhileRunning: true } : {}),
                     ...(showComposerResume && !isMateChat
                       ? { onResume: onResumeFromComposer }
@@ -7360,7 +7417,7 @@ export default function ChatView({
         <AutomationDialog
           open={automationDraftOpen}
           form={automationDraftForm}
-          projects={automationProjects}
+          projects={threadProjects}
           threads={automationThreads}
           warnings={automationDraftWarnings}
           acknowledgedWarningIds={acknowledgedAutomationWarnings}
@@ -7513,6 +7570,9 @@ export default function ChatView({
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                   {renderTranscript ? (
                     renderTranscript({
+                      hasPendingTurn:
+                        (hasPendingThreadWork || submittingMateThread === threadId) &&
+                        !isRevertingCheckpoint,
                       contentInsetBottomPx: composerTranscriptInsetPx,
                       threadDetailHydration,
                       onRetryThreadDetailSync: handleRetryThreadDetailSync,
