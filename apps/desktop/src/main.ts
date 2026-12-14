@@ -459,6 +459,22 @@ process.env.SYNARA_REMOTE_CONNECTIONS ??= "1";
 process.env.SYNARA_HOST ??= "0.0.0.0";
 process.env.SYNARA_ALLOW_INSECURE_REMOTE ??= "1";
 
+// Fork: make the app self-sufficient — boot the self-hosted infrastructure
+// (Postgres, quick tunnel, account API) in the background however the app was
+// launched. The script is idempotent and returns fast when everything is up,
+// so a dead tunnel or a reboot is repaired by simply opening the app again.
+try {
+  const infraScript = Path.join(OS.homedir(), ".synara-infra/start-synara.sh");
+  if (FS.existsSync(infraScript)) {
+    ChildProcess.spawn("bash", [infraScript, "--infra"], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
+  }
+} catch {
+  // Infrastructure bootstrap is best-effort; the app itself must never fail to start.
+}
+
 const desktopIdentity = isSourceDesktopBuild
   ? synaraSourceDesktopIdentity(synaraDesktopIdentity(desktopFlavor))
   : synaraDesktopIdentity(desktopFlavor);
