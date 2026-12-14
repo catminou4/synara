@@ -240,9 +240,7 @@ export async function startFakeWorkos(options: StartFakeWorkosOptions = {}): Pro
     // against the same database inherit the first run's hosts.
     const id =
       user.id ??
-      (deterministicIds && user.email
-        ? deriveId("user", user.email)
-        : `user_fake_${randomUUID()}`);
+      (deterministicIds && user.email ? deriveId("user", user.email) : `user_fake_${randomUUID()}`);
     // Explicitly-undefined keys are dropped before the spread: `{id: undefined}`
     // would otherwise overwrite the id resolved just above.
     const provided = Object.fromEntries(
