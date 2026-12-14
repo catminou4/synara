@@ -225,11 +225,24 @@ export async function startFakeWorkos(options: StartFakeWorkosOptions = {}): Pro
   let origin = "";
   let issuer = "";
 
+  // Fork: FAKE_WORKOS_DETERMINISTIC_IDS=1 derives user/org ids from the email or
+  // org name instead of randomness, so identities survive process restarts. A
+  // self-hosted dev-provider deployment restarts with every tunnel flip, and
+  // random ids orphaned every host, device and pairing row in the database on
+  // each restart. Tests keep the random default.
+  const deterministicIds = process.env.FAKE_WORKOS_DETERMINISTIC_IDS === "1";
+  const deriveId = (prefix: string, key: string): string =>
+    `${prefix}_fake_${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+
   function addUser(user: Partial<FakeWorkosUser> & { id?: string }): FakeWorkosUser {
     // Random, not sequential: host rows are keyed by WorkOS user id and the
     // test database outlives a run, so a counter would make the second run
     // against the same database inherit the first run's hosts.
-    const id = user.id ?? `user_fake_${randomUUID()}`;
+    const id =
+      user.id ??
+      (deterministicIds && user.email
+        ? deriveId("user", user.email)
+        : `user_fake_${randomUUID()}`);
     // Explicitly-undefined keys are dropped before the spread: `{id: undefined}`
     // would otherwise overwrite the id resolved just above.
     const provided = Object.fromEntries(
@@ -247,7 +260,11 @@ export async function startFakeWorkos(options: StartFakeWorkosOptions = {}): Pro
   function addOrganization(
     organization: { id?: string; name?: string } = {},
   ): FakeWorkosOrganization {
-    const id = organization.id ?? `org_fake_${randomUUID()}`;
+    const id =
+      organization.id ??
+      (deterministicIds && organization.name
+        ? deriveId("org", organization.name)
+        : `org_fake_${randomUUID()}`);
     const record: FakeWorkosOrganization = { id, name: organization.name ?? `Organization ${id}` };
     organizations.set(id, record);
     return record;
