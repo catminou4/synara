@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -80,6 +81,7 @@ import {
   createWindowsProcessSnapshotObserver,
   type ProcessChildrenSnapshotObserver,
 } from "../windowsProcessSnapshot";
+import { withoutHostEnvironment } from "../hostEnvironment";
 
 export type { TerminalSubprocessActivity } from "../subprocessActivity";
 
@@ -88,7 +90,11 @@ const DEFAULT_PERSIST_DEBOUNCE_MS = 250;
 const DEFAULT_SUBPROCESS_POLL_INTERVAL_MS = 1_000;
 const SUBPROCESS_IDLE_POLL_MULTIPLIER = 8;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
-const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
+const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 32;
+
+function historyDigest(history: string): string {
+  return `${history.length}:${createHash("sha256").update(history).digest("base64url")}`;
+}
 const OUTPUT_BATCH_INTERVAL_MS = 16;
 const OUTPUT_BATCH_SIZE_LIMIT = 131_072;
 const OUTPUT_BUFFER_HIGH_WATERMARK = 1_048_576;
@@ -101,38 +107,6 @@ const PROVIDER_INPUT_ACTIVITY_GRACE_MS = 120_000;
 const TERMINAL_INPUT_SETTLE_MS = 1_000;
 const PROVIDER_OUTPUT_ACTIVITY_GRACE_MS = 30_000;
 const SHUTDOWN_ESCALATION_SETTLE_MS = 25;
-const TERMINAL_ENV_BLOCKLIST = new Set([
-  "PORT",
-  "ELECTRON_RENDERER_PORT",
-  "ELECTRON_RUN_AS_NODE",
-  // An inherited host TERM (e.g. xterm-ghostty) and TERMINFO make spawned shells hit missing terminfo and garble line editing.
-  "TERM",
-  "TERMINFO",
-  "TERMINFO_DIRS",
-  "TERM_PROGRAM",
-  "TERM_PROGRAM_VERSION",
-  "TERM_SESSION_ID",
-  // Host color overrides must not leak in: a harness shell (e.g. codex exec sets NO_COLOR=1) would blank every ANSI color.
-  "NO_COLOR",
-  "FORCE_COLOR",
-  "CLICOLOR",
-  "CLICOLOR_FORCE",
-  "COLORFGBG",
-  "COLORTERM",
-  "GHOSTTY_RESOURCES_DIR",
-  "GHOSTTY_BIN_DIR",
-  "ITERM_PROFILE",
-  "ITERM_SESSION_ID",
-  "KITTY_WINDOW_ID",
-  "KITTY_PID",
-  "KITTY_INSTALLATION_DIR",
-  "WEZTERM_EXECUTABLE",
-  "WEZTERM_CONFIG_FILE",
-  "WEZTERM_PANE",
-  "WEZTERM_UNIX_SOCKET",
-  "ALACRITTY_SOCKET",
-  "ALACRITTY_WINDOW_ID",
-]);
 
 // node-pty only uses `name` when the env carries no TERM of its own, so TERM is pinned explicitly.
 const TERMINAL_SPAWN_TERM =
@@ -601,17 +575,6 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string): boolean {
-  const normalizedKey = key.toUpperCase();
-  if (normalizedKey.startsWith("SYNARA_")) {
-    return true;
-  }
-  if (normalizedKey.startsWith("VITE_")) {
-    return true;
-  }
-  return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
-}
-
 function createTerminalSpawnEnv(
   baseEnv: NodeJS.ProcessEnv,
   runtimeEnv?: Record<string, string> | null,
@@ -620,12 +583,7 @@ function createTerminalSpawnEnv(
     zshDir: string | null;
   },
 ): NodeJS.ProcessEnv {
-  const spawnEnv: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key)) continue;
-    spawnEnv[key] = value;
-  }
+  const spawnEnv = withoutHostEnvironment(baseEnv);
   spawnEnv.TERM = TERMINAL_SPAWN_TERM;
   spawnEnv.COLORTERM = "truecolor";
   if (runtimeEnv) {
@@ -731,6 +689,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
   private readonly persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Store a thunk so the O(maxBytes) history cap runs only when the debounced write fires, not on the per-flush hot path. */
   private readonly pendingPersistHistory = new Map<string, () => string>();
+  /** Store a compact digest instead of a full duplicate scrollback string for write deduplication. */
   private readonly persistedHistoryByKey = new Map<string, string>();
   private persistTempCounter = 0;
   private readonly threadLocks = new Map<string, Promise<void>>();
@@ -1886,7 +1845,8 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
   ): Promise<void> {
     const persistenceKey = toSessionKey(threadId, terminalId);
     const task = async () => {
-      if (this.persistedHistoryByKey.get(persistenceKey) === history) {
+      const digest = historyDigest(history);
+      if (this.persistedHistoryByKey.get(persistenceKey) === digest) {
         return;
       }
       const finalPath = this.historyPath(threadId, terminalId);
@@ -1898,7 +1858,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
         });
         await fs.promises.rename(tempPath, finalPath);
         await repairPrivateFile(finalPath);
-        this.persistedHistoryByKey.set(persistenceKey, history);
+        this.persistedHistoryByKey.set(persistenceKey, digest);
       } catch (error) {
         await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
         throw error;
@@ -1969,7 +1929,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
           mode: PRIVATE_FILE_MODE,
         });
       }
-      this.persistedHistoryByKey.set(persistenceKey, capped);
+      this.persistedHistoryByKey.set(persistenceKey, historyDigest(capped));
       return capped;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -1994,7 +1954,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
         mode: PRIVATE_FILE_MODE,
       });
       await repairPrivateFile(nextPath);
-      this.persistedHistoryByKey.set(persistenceKey, capped);
+      this.persistedHistoryByKey.set(persistenceKey, historyDigest(capped));
       try {
         await fs.promises.rm(legacyPath, { force: true });
       } catch (cleanupError) {
@@ -2007,7 +1967,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
       return capped;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.persistedHistoryByKey.set(persistenceKey, "");
+        this.persistedHistoryByKey.set(persistenceKey, historyDigest(""));
         return "";
       }
       throw error;

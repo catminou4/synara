@@ -15,6 +15,7 @@ import {
   isAgentCreatedChildThread,
 } from "@synara/shared/threadHierarchy";
 import { makeKeyedDrainableWorker } from "@synara/shared/KeyedDrainableWorker";
+import { estimateJsonChars } from "@synara/shared/schemaJson";
 import { SIDECHAT_INACTIVITY_EXPIRY_MS, sidechatExpiryMs } from "@synara/shared/sidechatExpiry";
 import {
   Cause,
@@ -37,13 +38,15 @@ import { ServerSettingsService } from "../../serverSettings.ts";
 import {
   toPersistenceSqlError,
   type OrchestrationEventStoreError,
-  type PersistenceSqlError,
+  PersistenceSqlError,
 } from "../../persistence/Errors.ts";
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import {
   OrchestrationCommandReceiptRepository,
   type OrchestrationCommandReceipt,
 } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
+import { QueuedTurnPromotionRepository } from "../../persistence/Services/QueuedTurnPromotions.ts";
+import { QueuedTurnPromotionRepositoryLive } from "../../persistence/Layers/QueuedTurnPromotions.ts";
 import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
 import { ManagedAttachmentRepositoryLive } from "../../persistence/Layers/ManagedAttachments.ts";
 import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
@@ -77,6 +80,7 @@ import {
   orchestrationCommandLane,
   isQuiescingCommandAdmissible,
 } from "../orchestrationAdmission.ts";
+import { checkpointRevertInProgressDetail } from "../commandInvariants.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import {
   discardMaterializedThreadGoalFile,
@@ -100,6 +104,7 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
   type OrchestrationDispatchContext,
+  type OrchestrationDispatchResult,
 } from "../Services/OrchestrationEngine.ts";
 
 const ORCHESTRATION_DISPATCH_TIMEOUT_MS = 45_000;
@@ -136,22 +141,6 @@ function hasCompactableThreadDetail(thread: OrchestrationReadModel["threads"][nu
   );
 }
 
-function estimatePayloadChars(value: Schema.Json, budget: number, depth = 0): number {
-  if (typeof value === "string") return value.length;
-  if (value === null || typeof value !== "object") return 8;
-  if (depth >= 32) return budget + 1;
-  let chars = 2;
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue;
-    const entry = (value as Readonly<Record<string, Schema.Json>>)[key]!;
-    chars += key.length + 2;
-    if (chars > budget) break;
-    chars += estimatePayloadChars(entry, budget - chars, depth + 1);
-    if (chars > budget) break;
-  }
-  return chars;
-}
-
 const idleActivityChars = new WeakMap<OrchestrationThreadActivity, number>();
 
 function estimateThreadDetailChars(thread: OrchestrationReadModel["threads"][number]): number {
@@ -165,7 +154,7 @@ function estimateThreadDetailChars(thread: OrchestrationReadModel["threads"][num
     if (CHECKPOINT_REVERT_LIFECYCLE_ACTIVITY_KINDS.has(activity.kind)) continue;
     let size = idleActivityChars.get(activity);
     if (size === undefined) {
-      size = activity.summary.length + 256 + estimatePayloadChars(activity.payload, limit);
+      size = activity.summary.length + 256 + estimateJsonChars(activity.payload, limit);
       idleActivityChars.set(activity, size);
     }
     chars += size;
@@ -222,8 +211,9 @@ interface CommandEnvelope {
   command: OrchestrationCommand;
   settleOnly: boolean;
   attachmentPrincipal: ManagedAttachmentPrincipal;
+  queuedPromotion: OrchestrationDispatchContext["queuedPromotion"];
   readLiveSteerTurn: OrchestrationDispatchContext["readLiveSteerTurn"];
-  result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
+  result: Deferred.Deferred<OrchestrationDispatchResult, OrchestrationDispatchError>;
   executionState: Ref.Ref<CommandExecutionState>;
   deadlineAtMs: number;
 }
@@ -284,6 +274,7 @@ function isShellMetadataEvent(event: OrchestrationEvent): event is ShellMetadata
 const makeOrchestrationEngine = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const eventStore = yield* OrchestrationEventStore;
+  const queuedTurnPromotions = yield* QueuedTurnPromotionRepository;
   const commandReceiptRepository = yield* OrchestrationCommandReceiptRepository;
   const managedAttachments = yield* ManagedAttachmentRepository;
   const messageRepository = yield* ProjectionThreadMessageRepository;
@@ -1165,6 +1156,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           }
           yield* Deferred.succeed(envelope.result, {
             sequence: existingReceipt.value.resultSequence,
+            ...(envelope.queuedPromotion ? { replayedPromotion: true as const } : {}),
           });
           return;
         }
@@ -1587,6 +1579,19 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               });
             }
 
+            // A committed start must never leave a claim that recovery could reserve again.
+            if (envelope.queuedPromotion) {
+              const promoted = yield* queuedTurnPromotions.markPromoted({
+                ...envelope.queuedPromotion,
+                promotedAt: new Date().toISOString(),
+              });
+              if (!promoted) {
+                return yield* makeCommandInternalError(
+                  command,
+                  "Queued turn promotion lost claim ownership.",
+                );
+              }
+            }
             const receiptInserted = yield* commandReceiptRepository.insert({
               commandId: envelope.command.commandId,
               aggregateKind: lastSavedEvent.aggregateKind,
@@ -1627,7 +1632,9 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               if (
                 Option.isSome(typedFailure) &&
                 (typedFailure.value instanceof OrchestrationCommandInvariantError ||
-                  typedFailure.value instanceof OrchestrationCommandIdentityCollisionError)
+                  typedFailure.value instanceof OrchestrationCommandIdentityCollisionError ||
+                  (typedFailure.value instanceof PersistenceSqlError &&
+                    typedFailure.value.operation === "QueuedTurnPromotion.markPromoted"))
               ) {
                 return Effect.fail(typedFailure.value);
               }
@@ -1764,7 +1771,15 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             error = resolvedTimeoutOutcome.left;
           }
 
-          if (Schema.is(OrchestrationCommandInvariantError)(error)) {
+          // A checkpoint fence defers a claimed queue row. A rejection receipt would permanently block its stable id.
+          if (
+            Schema.is(OrchestrationCommandInvariantError)(error) &&
+            !(
+              envelope.queuedPromotion &&
+              envelope.command.type === "thread.turn.dispatch-queued" &&
+              error.detail === checkpointRevertInProgressDetail(envelope.command.threadId)
+            )
+          ) {
             const aggregateRef = commandToAggregateRef(envelope.command);
             yield* maintenanceLock.withPriority(commandPriority(envelope))(
               commandReceiptRepository
@@ -2025,11 +2040,16 @@ const makeOrchestrationEngine = Effect.gen(function* () {
 
   const dispatch: OrchestrationEngineShape["dispatch"] = (command, context) =>
     Effect.gen(function* () {
-      const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
+      const result = yield* Deferred.make<
+        OrchestrationDispatchResult,
+        OrchestrationDispatchError
+      >();
       const executionState = yield* Ref.make<CommandExecutionState>("queued");
       const envelope: CommandEnvelope = {
         command,
         settleOnly: context?.settleOnly === true,
+        queuedPromotion:
+          command.type === "thread.turn.dispatch-queued" ? context?.queuedPromotion : undefined,
         readLiveSteerTurn: context?.readLiveSteerTurn,
         attachmentPrincipal: context?.attachmentPrincipal ?? LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
         result,
@@ -2326,6 +2346,7 @@ export const OrchestrationEngineLive = Layer.effect(
   OrchestrationEngineService,
   makeOrchestrationEngine,
 ).pipe(
+  Layer.provide(QueuedTurnPromotionRepositoryLive),
   Layer.provide(ProjectionThreadMessageRepositoryLive),
   Layer.provideMerge(ManagedAttachmentRepositoryLive),
 );

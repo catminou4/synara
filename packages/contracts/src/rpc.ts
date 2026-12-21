@@ -348,6 +348,8 @@ import {
   GitWorkingTreeDiffStatsResult,
   GitRemoveIndexLockInput,
   GitRemoveWorktreeInput,
+  GitRunWorktreeSetupInput,
+  GitRunWorktreeSetupResult,
   GitResolvePullRequestResult,
   GitRunStackedActionInput,
   GitStageFilesInput,
@@ -524,6 +526,13 @@ import {
   StatsGetUsageAnalyticsInput,
   StatsGetUsageAnalyticsResult,
 } from "./stats";
+import {
+  ServerCleanStorageInput,
+  ServerGetStorageUsageInput,
+  ServerGetWorktreeFoldersInput,
+  ServerStorageUsage,
+  ServerWorktreeFolders,
+} from "./storage";
 import {
   HostsEnrollmentResult,
   HostsHostInput,
@@ -1451,6 +1460,12 @@ export const WsGitRemoveWorktreeRpc = Rpc.make(WS_METHODS.gitRemoveWorktree, {
   error: WsRpcError,
 });
 
+export const WsGitRunWorktreeSetupRpc = Rpc.make(WS_METHODS.gitRunWorktreeSetup, {
+  payload: GitRunWorktreeSetupInput,
+  success: GitRunWorktreeSetupResult,
+  error: WsRpcError,
+});
+
 export const WsGitCreateBranchRpc = Rpc.make(WS_METHODS.gitCreateBranch, {
   payload: GitCreateBranchInput,
   success: Schema.Void,
@@ -1710,6 +1725,24 @@ export const WsServerGetMcpConnectorSetupRpc = Rpc.make(WS_METHODS.serverGetMcpC
 export const WsServerListWorktreesRpc = Rpc.make(WS_METHODS.serverListWorktrees, {
   payload: Schema.Struct({}),
   success: ServerListWorktreesResult,
+  error: WsRpcError,
+});
+
+export const WsServerGetStorageUsageRpc = Rpc.make(WS_METHODS.serverGetStorageUsage, {
+  payload: ServerGetStorageUsageInput,
+  success: ServerStorageUsage,
+  error: WsRpcError,
+});
+
+export const WsServerGetWorktreeFoldersRpc = Rpc.make(WS_METHODS.serverGetWorktreeFolders, {
+  payload: ServerGetWorktreeFoldersInput,
+  success: ServerWorktreeFolders,
+  error: WsRpcError,
+});
+
+export const WsServerCleanStorageRpc = Rpc.make(WS_METHODS.serverCleanStorage, {
+  payload: ServerCleanStorageInput,
+  success: ServerStorageUsage,
   error: WsRpcError,
 });
 
@@ -2707,6 +2740,7 @@ export type WsFeatureRpc =
   | typeof WsGitCreateWorktreeRpc
   | typeof WsGitCreateDetachedWorktreeRpc
   | typeof WsGitRemoveWorktreeRpc
+  | typeof WsGitRunWorktreeSetupRpc
   | typeof WsGitCreateBranchRpc
   | typeof WsGitCheckoutRpc
   | typeof WsGitStashAndCheckoutRpc
@@ -2747,6 +2781,9 @@ export type WsFeatureRpc =
   | typeof WsServerDisconnectMcpConnectorRpc
   | typeof WsServerGetMcpConnectorSetupRpc
   | typeof WsServerListWorktreesRpc
+  | typeof WsServerGetStorageUsageRpc
+  | typeof WsServerGetWorktreeFoldersRpc
+  | typeof WsServerCleanStorageRpc
   | typeof WsServerPreviewWebsiteRpc
   | typeof WsServerListLocalServersRpc
   | typeof WsServerStopLocalServerRpc
@@ -2950,6 +2987,7 @@ const wsApplicationRpcGroup = RpcGroup.make(
   WsGitCreateWorktreeRpc,
   WsGitCreateDetachedWorktreeRpc,
   WsGitRemoveWorktreeRpc,
+  WsGitRunWorktreeSetupRpc,
   WsGitCreateBranchRpc,
   WsGitCheckoutRpc,
   WsGitStashAndCheckoutRpc,
@@ -2990,6 +3028,9 @@ const wsApplicationRpcGroup = RpcGroup.make(
   WsServerDisconnectMcpConnectorRpc,
   WsServerGetMcpConnectorSetupRpc,
   WsServerListWorktreesRpc,
+  WsServerGetStorageUsageRpc,
+  WsServerGetWorktreeFoldersRpc,
+  WsServerCleanStorageRpc,
   WsServerPreviewWebsiteRpc,
   WsServerListLocalServersRpc,
   WsServerStopLocalServerRpc,

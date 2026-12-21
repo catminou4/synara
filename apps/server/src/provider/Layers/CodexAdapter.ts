@@ -1479,6 +1479,9 @@ function mapToRuntimeEvents(
         turnId,
         type: "turn.started",
         payload: {
+          ...(event.reviewContinuationOf
+            ? { reviewContinuationOf: event.reviewContinuationOf }
+            : {}),
           ...(asString(turn?.model) ? { model: asString(turn?.model) } : {}),
           ...(asString(turn?.effort) ? { effort: asString(turn?.effort) } : {}),
         },
@@ -2339,6 +2342,7 @@ const makeCodexAdapter = (options?: CodexAdapterLiveOptions) =>
       }
 
       const managerInput: CodexAppServerStartSessionInput = {
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         threadId: input.threadId,
         provider: "codex",
         ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),

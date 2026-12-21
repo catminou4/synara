@@ -16,6 +16,7 @@ import {
   lazy,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -34,7 +35,6 @@ import {
   deriveTimelineEntries,
   formatClockDuration,
   formatClockElapsed,
-  isFileChangeWorkLogEntry,
   type WorkLogEntry,
 } from "../../session-logic";
 import type { WorkLogUserInputExchangeItem } from "../../workLog";
@@ -116,7 +116,6 @@ import { InlineAgentChip } from "./InlineAgentChip";
 import { EditedFileRow } from "./EditedFileRow";
 import { MessageActionButton, MESSAGE_ACTION_ICON_CLASS_NAME } from "./MessageActionButton";
 import { MessageCopyButton } from "./MessageCopyButton";
-import { mergeSubagentRunEntries } from "./SubagentRunCard.logic";
 import { AssistantSelectionsSummaryChip } from "./AssistantSelectionsSummaryChip";
 import { FileAttachmentChip } from "./FileAttachmentChip";
 import { FileCommentsSummaryChip } from "./FileCommentsSummaryChip";
@@ -134,42 +133,40 @@ import {
   type UserTurnMarkerKind,
 } from "./userTurnMarker";
 import {
-  collectAbsoluteFilePathsFromWorkEntries,
-  collectInlineVisuals,
-  collectInlineVisualEmbedOwners,
   canSubmitUserMessageEdit,
-  capOpenWorkEntryRenderChunks,
-  collapsibleHiddenRowCount,
-  isFoldedWorkEntryChunk,
-  chunkCollapsedTurnItems,
-  computeStableMessagesTimelineRows,
-  deriveMessagesTimelineRowsIncremental,
+  type CollapsedTurnItem,
+  type CollapsedTurnLine,
+  collapsedTurnLines,
+  collectAbsoluteFilePathsFromWorkEntries,
+  collectInlineVisualEmbedOwners,
+  collectInlineVisuals,
+  foldedTurnItems,
   formatTurnHeaderLabel,
-  inlineWorkGroupListEntries,
+  hasGenericFileChangeEntry,
+  inlineWorkLines,
   isPinnedSubagentRunEntry,
   isWorkRowYieldedToLiveToolCall,
-  MAX_VISIBLE_WORK_LOG_ENTRIES,
-  planWorkEntryRenderChunks,
-  type CollapsedTurnChunk,
-  type CollapsedTurnItem,
   type MessagesTimelineRow,
+  type MessagesTimelineRowsInput,
   resolveAssistantMessageCopyState,
   resolveAssistantMessageDisplayText,
+  resolveLiveTailClaim,
   resolveThreadFindJumpTarget,
   resolveWorkEntryJumpTarget,
-  resolveLiveTailClaim,
   standaloneWorkGroupListEntries,
+  standaloneWorkLines,
   synaraThreadCreationsOf,
-  type MessagesTimelineRowsCache,
-  type MessagesTimelineRowsInput,
-  type StableMessagesTimelineRowsState,
+  turnHeaderShowsWithoutWork,
   type TurnTiming,
   withoutLiveToolCallRun,
+  type WorkLine,
 } from "./MessagesTimeline.logic";
+import { useTimelineRows } from "./useTimelineRows";
 import { rewriteThreadIdsAsMarkdownLinks } from "./project/projectPanel.logic";
-import { summarizeToolCallGroup } from "./toolCallGroup.logic";
 import { LiveToolCallLine, ToolCallGroupSummaryRow } from "./ToolCallGroupSummaryRow";
 import { TurnHeaderLine } from "./TurnHeaderLine";
+import { readLegendListState } from "./transcriptScroll";
+import { TranscriptReadingContext } from "./transcriptReadingContext";
 import { getScrollContainer, useTailAnchorScroll } from "./useTailAnchorScroll";
 import { useTimelineRowOverlapGuard } from "./useTimelineRowOverlapGuard";
 import { useTimelineRowHeightHints } from "./useTimelineRowHeightHints";
@@ -231,10 +228,9 @@ import {
 } from "./threadFind.logic";
 import { useTranslation } from "~/i18n";
 
-const MAX_VISIBLE_INLINE_TOOL_ENTRIES = 4;
 const EMPTY_EDITOR_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const EMPTY_AVAILABLE_EDITORS: ReadonlyArray<EditorId> = [];
-const MAX_VISIBLE_CHANGED_FILES = 5;
+const MAX_VISIBLE_CHANGED_FILES = 3;
 const BOTTOM_CONTENT_INSET_PX = 64;
 const MESSAGE_HOVER_REVEAL_CLASS_NAME =
   "opacity-0 transition-opacity pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto";
@@ -256,14 +252,8 @@ function scrollLegendListToEnd(listRef: RefObject<LegendListRef | null>): void {
 function scrollLegendListToIndex(
   listRef: RefObject<LegendListRef | null>,
   params: Parameters<LegendListRef["scrollToIndex"]>[0],
-): void {
-  void listRef.current?.scrollToIndex(params);
-}
-
-function readLegendListState(
-  listRef: RefObject<LegendListRef | null>,
-): ReturnType<NonNullable<LegendListRef["getState"]>> | undefined {
-  return listRef.current?.getState?.();
+): Promise<void> | undefined {
+  return listRef.current?.scrollToIndex(params);
 }
 
 export interface MessagesTimelineController {
@@ -717,9 +707,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       [groupKey]: open,
     }));
   }, []);
-  const [expandedFileChangesByTurnId, setExpandedFileChangesByTurnId] = useState<
-    Record<string, boolean>
-  >({});
   const [expandedFileListByTurnId, setExpandedFileListByTurnId] = useState<Record<string, boolean>>(
     {},
   );
@@ -833,7 +820,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     ],
   );
   const rows = useTimelineRows(rowsInput, heightCacheScope);
+  const reading = useContext(TranscriptReadingContext);
   const structuralRows = useStableValue(rows, sameTimelineStructure);
+  const readingTarget = reading?.initial;
+  const readingIndex = useMemo(
+    () =>
+      readingTarget && !followLiveOutput
+        ? structuralRows.findIndex((row) => row.id === readingTarget.rowId)
+        : -1,
+    [structuralRows, readingTarget, followLiveOutput],
+  );
   const canRenderForkSourceDivider = forkSource !== null && onOpenThread !== undefined;
   const forkSourceDivider = useMemo(
     () =>
@@ -1019,7 +1015,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         }
         return changed ? next : previous;
       });
-      scrollLegendListToIndex(resolvedListRef, {
+      void scrollLegendListToIndex(resolvedListRef, {
         index: target.rowIndex,
         animated: true,
         viewPosition: 0.2,
@@ -1130,7 +1126,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           mounted.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
           return;
         }
-        scrollLegendListToIndex(resolvedListRef, {
+        void scrollLegendListToIndex(resolvedListRef, {
           index: target.rowIndex,
           animated: true,
           viewPosition: 0.3,
@@ -1186,11 +1182,35 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   useEffect(() => clearTailExpansionScrollTimers, [clearTailExpansionScrollTimers]);
   const ignoreTimelineImageLoad = useCallback(() => {}, []);
   const latestEditableUserMessageId = editableUserMessageId ?? null;
-  const previousRowCountRef = useRef(rows.length);
+  const previousRowCountRef = useRef(readingTarget ? 0 : rows.length);
+  useLayoutEffect(() => {
+    if (!readingTarget || !reading?.restore.isPending() || readingIndex < 0) return;
+    if (!previousRowCountRef.current) {
+      reading.restore.finish();
+      return;
+    }
+    // A prepend can remeasure rows above the target while LegendList is scrolling to an estimated position.
+    const params = { index: readingIndex, viewOffset: readingTarget.viewOffset, animated: false };
+    let cancelled = false;
+    void scrollLegendListToIndex(resolvedListRef, params)?.then(() => {
+      if (cancelled || !reading.restore.isPending()) return;
+      reading.restore.finish();
+      const state = readLegendListState(resolvedListRef);
+      if (
+        state &&
+        Math.abs(state.positionAtIndex(readingIndex) - state.scroll - params.viewOffset) > 1
+      ) {
+        void scrollLegendListToIndex(resolvedListRef, params);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [reading, readingTarget, readingIndex, resolvedListRef]);
   useEffect(() => {
     const previousRowCount = previousRowCountRef.current;
     previousRowCountRef.current = rows.length;
-    if (previousRowCount > 0 || rows.length === 0) {
+    if (previousRowCount > 0 || rows.length === 0 || reading?.initial) {
       return;
     }
     onIsAtEndChange?.(true);
@@ -1200,7 +1220,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     return () => {
       window.cancelAnimationFrame(frameId);
     };
-  }, [onIsAtEndChange, resolvedListRef, rows.length]);
+  }, [onIsAtEndChange, resolvedListRef, rows.length, reading]);
   const userMessageAnchors = useMemo<MessageTrailAnchor[]>(() => {
     const anchors: MessageTrailAnchor[] = [];
     structuralRows.forEach((row, index) => {
@@ -1419,12 +1439,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       window.cancelAnimationFrame(frameId);
     };
   }, [emitTrailHighlightsForViewport, onTrailHighlightsChange, resolvedListRef, rows.length]);
-  const toggleFileChangesExpanded = useCallback((turnId: TurnId) => {
-    setExpandedFileChangesByTurnId((current) => ({
-      ...current,
-      [turnId]: !(current[turnId] ?? true),
-    }));
-  }, []);
   const toggleFileListExpanded = useCallback((turnId: TurnId) => {
     setExpandedFileListByTurnId((current) => ({
       ...current,
@@ -1462,21 +1476,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
 
   const renderSettledTurnHeader = (row: Extract<MessagesTimelineRow, { kind: "message" }>) => {
     const knownAbsoluteFilePaths = knownAbsoluteFilePathsForRow(row);
-    const collapsedTurnItems = row.collapsedTurnItems?.filter(
-      (item) =>
-        item.kind !== "work" ||
-        !(
-          item.entry.synaraThreadCreation ||
-          item.entry.canvasTurn ||
-          item.entry.computerSetupRequired ||
-          item.entry.computerControlDenied ||
-          isPinnedSubagentRunEntry(item.entry, liveSubagentRunEntryIds)
-        ),
-    );
-    const hasCollapsedWork = Boolean(collapsedTurnItems && collapsedTurnItems.length > 0);
-    const showsHeaderWithoutWork =
-      row.turnHeader !== undefined &&
-      (row.turnHeader.outcome !== "completed" || (row.turnHeader.resumedBy?.length ?? 0) > 0);
+    const collapsedTurnItems = foldedTurnItems(row.collapsedTurnItems, liveSubagentRunEntryIds);
+    const hasCollapsedWork = collapsedTurnItems.length > 0;
+    const showsHeaderWithoutWork = turnHeaderShowsWithoutWork(row.turnHeader);
     const isCollapsedWorkExpanded = hasCollapsedWork
       ? (expandedCollapsedWork[row.message.id] ?? false)
       : false;
@@ -1529,27 +1531,19 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         </div>
       );
     };
-    const renderCollapsedTurnChunk = (chunk: CollapsedTurnChunk, keyPrefix: string) => {
-      if (chunk.kind === "item") {
-        return renderCollapsedTurnItem(chunk.item, keyPrefix);
-      }
-      const summary = summarizeToolCallGroup(chunk.entries, t);
-      if (!summary) {
-        return chunk.entries.map((entry) =>
-          renderCollapsedTurnItem({ kind: "work", id: entry.id, entry }, keyPrefix),
-        );
-      }
-      const summaryOverrideKey = `turn:${row.message.id}:${chunk.id}`;
+    const renderCollapsedTurnLine = (line: CollapsedTurnLine, keyPrefix: string) => {
+      if (line.kind === "item") return renderCollapsedTurnItem(line.item, keyPrefix);
+      const summaryOverrideKey = `turn:${row.message.id}:${line.id}`;
       return (
         <ToolCallGroupSummaryRow
-          key={`${keyPrefix}:tool-group:${row.message.id}:${chunk.id}`}
-          summary={summary}
+          key={`${keyPrefix}:tool-group:${row.message.id}:${line.id}`}
+          summary={line.summary}
           open={toolGroupSummaryOverrides[summaryOverrideKey] ?? false}
           onToggle={(open) => setToolGroupSummaryOpen(summaryOverrideKey, open)}
           fontSizePx={normalizedChatFontSizePx}
           renderChildren={() => (
             <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
-              {chunk.entries.map((entry) =>
+              {line.entries.map((entry) =>
                 renderCollapsedTurnItem({ kind: "work", id: entry.id, entry }, keyPrefix),
               )}
             </div>
@@ -1570,8 +1564,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               open={settledCollapseTransition.open}
               contentClassName={cn(WORK_ROW_STACK_CLASS_NAME, "pb-2.5")}
             >
-              {chunkCollapsedTurnItems(settledCollapseTransition.items).map((chunk) =>
-                renderCollapsedTurnChunk(chunk, "settling-turn-close"),
+              {collapsedTurnLines(settledCollapseTransition.items, t).map((line) =>
+                renderCollapsedTurnLine(line, "settling-turn-close"),
               )}
             </DisclosureRegion>
           </div>
@@ -1609,8 +1603,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                       cn(WORK_ROW_STACK_CLASS_NAME, "mb-2.5"),
                     )}
                   >
-                    {chunkCollapsedTurnItems(collapsedTurnItems!).map((chunk) =>
-                      renderCollapsedTurnChunk(chunk, "collapsed-panel"),
+                    {collapsedTurnLines(collapsedTurnItems, t).map((line) =>
+                      renderCollapsedTurnLine(line, "collapsed-panel"),
                     )}
                   </div>
                 </CollapsiblePanel>
@@ -1630,6 +1624,56 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       </>
     );
   };
+
+  const renderWorkLines = (
+    lines: ReadonlyArray<WorkLine>,
+    options: {
+      summaryKeyPrefix: string;
+      renderEntry: (entry: WorkLogEntry, grouped: boolean) => ReactNode;
+      groupId: string | null;
+      expanded: boolean;
+      overflowLabel: (hiddenCount: number) => string;
+    },
+  ) =>
+    lines.map((line) => {
+      if (line.kind === "entry") return options.renderEntry(line.entry, false);
+      if (line.kind === "group") {
+        const summaryKey = `${options.summaryKeyPrefix}:${line.id}`;
+        return (
+          <ToolCallGroupSummaryRow
+            key={`tool-summary:${summaryKey}`}
+            summary={line.summary}
+            open={toolGroupSummaryOverrides[summaryKey] ?? false}
+            onToggle={(open) => setToolGroupSummaryOpen(summaryKey, open)}
+            fontSizePx={normalizedChatFontSizePx}
+            renderChildren={() => (
+              <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
+                {line.entries.map((entry) => options.renderEntry(entry, true))}
+              </div>
+            )}
+          />
+        );
+      }
+      const { groupId } = options;
+      if (groupId === null) return null;
+      return (
+        <div key={`work-overflow:${groupId}`} className="py-0.5">
+          <button
+            type="button"
+            className={cn(
+              "leading-5 transition-colors duration-150 hover:text-foreground",
+              MUTED_LABEL_TEXT_CLASS_NAME,
+            )}
+            style={{ fontSize: `${normalizedChatFontSizePx}px` }}
+            onClick={() => handleToggleWorkGroup(groupId)}
+          >
+            {options.expanded
+              ? t("workspace:timeline_showLess")
+              : options.overflowLabel(line.hiddenCount)}
+          </button>
+        </div>
+      );
+    });
 
   const renderSynaraThreadCreation = (
     creation: NonNullable<WorkLogEntry["synaraThreadCreation"]>,
@@ -1774,95 +1818,16 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               {...(onEnableComputerControl ? { onEnableComputerControl } : {})}
             />
           );
-          if (groupedEntries.every((entry) => entry.subagentRun)) {
-            return renderEntryRow(mergeSubagentRunEntries(groupedEntries));
-          }
           const isExpanded = expandedWorkGroupsState[groupId] ?? false;
-          const plannedRenderChunks = planWorkEntryRenderChunks(groupedEntries);
-          const cappedRenderPlan = capOpenWorkEntryRenderChunks(plannedRenderChunks, {
-            expanded: isExpanded,
-            maxVisibleEntries: MAX_VISIBLE_WORK_LOG_ENTRIES,
-            keep: "last",
-            shouldCapEntry: (workEntry) =>
-              !workEntry.computerControlDenied &&
-              !workEntry.computerSetupRequired &&
-              !workEntry.subagentRun,
-          });
-          const renderChunks = cappedRenderPlan.chunks;
-          const hasCollapsedChunk = renderChunks.some(isFoldedWorkEntryChunk);
-          if (hasCollapsedChunk) {
-            return (
-              <div className={WORK_ROW_STACK_CLASS_NAME}>
-                <div className={WORK_ROW_STACK_CLASS_NAME}>
-                  {renderChunks.map((chunk) => {
-                    const summary = chunk.summary;
-                    if (!summary) return chunk.entries.map(renderEntryRow);
-                    const summaryKey = `${groupId}:${chunk.id}`;
-                    return (
-                      <ToolCallGroupSummaryRow
-                        key={`tool-summary:${summaryKey}`}
-                        summary={summary}
-                        open={toolGroupSummaryOverrides[summaryKey] ?? false}
-                        onToggle={(open) => setToolGroupSummaryOpen(summaryKey, open)}
-                        fontSizePx={normalizedChatFontSizePx}
-                        renderChildren={() => (
-                          <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
-                            {chunk.entries.map(renderEntryRow)}
-                          </div>
-                        )}
-                      />
-                    );
-                  })}
-                </div>
-                {cappedRenderPlan.hasOverflow && (
-                  <div className="py-0.5">
-                    <button
-                      type="button"
-                      className={cn(
-                        "leading-5 transition-colors duration-150 hover:text-foreground",
-                        MUTED_LABEL_TEXT_CLASS_NAME,
-                      )}
-                      style={{ fontSize: `${normalizedChatFontSizePx}px` }}
-                      onClick={() => handleToggleWorkGroup(groupId)}
-                    >
-                      {isExpanded
-                        ? t("workspace:timeline_showLess")
-                        : t("chat:showMore", { value0: cappedRenderPlan.hiddenEntryCount })}
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          }
-          const hasOverflow =
-            collapsibleHiddenRowCount(groupedEntries.length, MAX_VISIBLE_WORK_LOG_ENTRIES) > 0;
-          const visibleEntries =
-            hasOverflow && !isExpanded
-              ? groupedEntries.slice(-MAX_VISIBLE_WORK_LOG_ENTRIES)
-              : groupedEntries;
-          const hiddenCount = groupedEntries.length - visibleEntries.length;
-          const showOverflowToggle = hasOverflow;
-
           return (
             <div className={WORK_ROW_STACK_CLASS_NAME}>
-              <div className={WORK_ROW_STACK_CLASS_NAME}>{visibleEntries.map(renderEntryRow)}</div>
-              {showOverflowToggle && (
-                <div className="py-0.5">
-                  <button
-                    type="button"
-                    className={cn(
-                      "leading-5 transition-colors duration-150 hover:text-foreground",
-                      MUTED_LABEL_TEXT_CLASS_NAME,
-                    )}
-                    style={{ fontSize: `${normalizedChatFontSizePx}px` }}
-                    onClick={() => handleToggleWorkGroup(groupId)}
-                  >
-                    {isExpanded
-                      ? t("workspace:timeline_showLess")
-                      : t("chat:showMore", { value0: hiddenCount })}
-                  </button>
-                </div>
-              )}
+              {renderWorkLines(standaloneWorkLines(groupedEntries, isExpanded), {
+                summaryKeyPrefix: groupId,
+                renderEntry: renderEntryRow,
+                groupId,
+                expanded: isExpanded,
+                overflowLabel: (hiddenCount) => t("chat:showMore", { value0: hiddenCount }),
+              })}
             </div>
           );
         })()}
@@ -2282,63 +2247,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         row.message.role === "assistant" &&
         (() => {
           const messageText = resolveAssistantMessageDisplayText(row);
-          const buildWorkDisplay = (allWorkEntries: WorkLogEntry[], workGroupId: string | null) => {
-            const workEntries = withoutLiveToolCallRun(
-              allWorkEntries,
+          const withoutLiveCall = (entries: WorkLogEntry[], workGroupId: string | null) =>
+            withoutLiveToolCallRun(
+              entries,
               workGroupId !== null && workGroupId === liveToolCallGroupId
                 ? liveToolCallChunkId
                 : null,
               liveToolCallEntryOnly,
             );
-            const displayEntries = workEntries.filter(
-              (entry) => !entry.synaraThreadCreation && !entry.canvasTurn,
-            );
-            const toolEntries = displayEntries.filter((entry) => entry.tone === "tool");
-            const statusEntries = displayEntries.filter((entry) => entry.tone !== "tool");
-            const toolGroupId = toolEntries.length > 0 ? workGroupId : null;
-            const toolExpanded =
-              toolGroupId !== null ? (expandedWorkGroupsState[toolGroupId] ?? false) : false;
-            const collapsibleToolCount = collapsibleHiddenRowCount(
-              toolEntries.length,
-              MAX_VISIBLE_INLINE_TOOL_ENTRIES,
-            );
-            const visibleToolEntries =
-              toolExpanded || collapsibleToolCount === 0
-                ? toolEntries
-                : activeTurnInProgress
-                  ? toolEntries.slice(-MAX_VISIBLE_INLINE_TOOL_ENTRIES)
-                  : toolEntries.slice(0, MAX_VISIBLE_INLINE_TOOL_ENTRIES);
-            const hasGenericFileChangeEntry = toolEntries.some(
-              (workEntry) =>
-                isFileChangeWorkLogEntry(workEntry) && (workEntry.changedFiles?.length ?? 0) === 0,
-            );
-            const isRenderableToolEntry = (workEntry: WorkLogEntry) =>
-              !(
-                hasGenericFileChangeEntry &&
-                isFileChangeWorkLogEntry(workEntry) &&
-                (workEntry.changedFiles?.length ?? 0) === 0
-              );
-            return {
-              toolEntries,
-              statusEntries,
-              toolGroupId,
-              toolExpanded,
-              orderedRenderableEntries: inlineWorkGroupListEntries(workEntries),
-              renderableToolEntries: toolEntries.filter(isRenderableToolEntry),
-              visibleRenderableToolEntries: visibleToolEntries.filter(isRenderableToolEntry),
-              hiddenToolCount: toolEntries.length - visibleToolEntries.length,
-              hasToolOverflow: collapsibleToolCount > 0,
-              hasGenericFileChangeEntry,
-            };
-          };
-          const leadingWorkDisplay = buildWorkDisplay(
+          const leadingWorkGroupId = row.leadingWorkGroupId ?? null;
+          const inlineWorkGroupId = row.inlineWorkGroupId ?? null;
+          const leadingWorkEntries = withoutLiveCall(
             row.leadingWorkEntries ?? [],
-            row.leadingWorkGroupId ?? null,
+            leadingWorkGroupId,
           );
-          const inlineWorkDisplay = buildWorkDisplay(
-            row.inlineWorkEntries ?? [],
-            row.inlineWorkGroupId ?? null,
-          );
+          const inlineWorkEntries = withoutLiveCall(row.inlineWorkEntries ?? [], inlineWorkGroupId);
           const responseContinues = row.assistantResponseContinues === true;
           const responseActionClassName = responseContinues
             ? MESSAGE_HOVER_REVEAL_CLASS_NAME
@@ -2359,8 +2282,8 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           const turnSummary = row.assistantTurnDiffSummary;
           const fileDiffStatByPath = fileDiffStatByPathForTurnSummary(turnSummary);
           const inlineEditedFilesFromTurnSummary =
-            (leadingWorkDisplay.hasGenericFileChangeEntry ||
-              inlineWorkDisplay.hasGenericFileChangeEntry) &&
+            (hasGenericFileChangeEntry(leadingWorkEntries) ||
+              hasGenericFileChangeEntry(inlineWorkEntries)) &&
             (turnSummary?.files.length ?? 0) > 0
               ? turnSummary!.files
               : [];
@@ -2415,60 +2338,46 @@ export const MessagesTimeline = memo(function MessagesTimeline({
               ),
             ).values(),
           ];
-          const collapsedTurnItems = row.collapsedTurnItems?.filter(
-            (item) =>
-              item.kind !== "work" ||
-              !(
-                item.entry.synaraThreadCreation ||
-                item.entry.canvasTurn ||
-                item.entry.computerSetupRequired ||
-                item.entry.computerControlDenied ||
-                isPinnedSubagentRunEntry(item.entry, liveSubagentRunEntryIds)
-              ),
-          );
-          const hasCollapsedWork = Boolean(collapsedTurnItems?.length);
-          const isTailContentRow = row.id === tailContentRowId;
-          const renderWorkDisplay = (
-            display: typeof leadingWorkDisplay,
+          const hasCollapsedWork =
+            foldedTurnItems(row.collapsedTurnItems, liveSubagentRunEntryIds).length > 0;
+          const renderInlineWork = (
+            entries: WorkLogEntry[],
+            workGroupId: string | null,
             placement: "leading" | "inline",
           ) => {
-            const renderInlineToolRow = (workEntry: WorkLogEntry) => (
+            const renderInlineToolRow = (workEntry: WorkLogEntry, grouped: boolean) => (
               <TimelineWorkEntryRow
                 key={`${placement}-tool-row:${row.message.id}:${workEntry.id}`}
                 workEntry={workEntry}
                 chatMetaFontSizePx={appTypographyScale.chatMetaPx}
                 textFontSizePx={normalizedChatFontSizePx}
                 density="compact"
-                fileDiffStatByPath={fileDiffStatByPath}
                 markdownCwd={markdownCwd}
                 threadId={threadId}
                 onImageExpand={onImageExpand}
-                onOpenTurnDiff={onOpenTurnDiff}
                 timestampFormat={timestampFormat}
                 {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
                 {...(onOpenAutomation ? { onOpenAutomation } : {})}
                 {...(computerControlEnabled !== undefined ? { computerControlEnabled } : {})}
                 {...(onEnableComputerControl ? { onEnableComputerControl } : {})}
-                {...(turnSummary?.turnId ? { turnId: turnSummary.turnId } : {})}
+                {...(grouped || workEntry.tone === "tool"
+                  ? {
+                      fileDiffStatByPath,
+                      onOpenTurnDiff,
+                      ...(turnSummary?.turnId ? { turnId: turnSummary.turnId } : {}),
+                    }
+                  : {})}
               />
             );
-            const plannedRenderChunks = planWorkEntryRenderChunks(display.orderedRenderableEntries);
-            const cappedRenderPlan = capOpenWorkEntryRenderChunks(plannedRenderChunks, {
-              expanded: display.toolExpanded,
-              maxVisibleEntries: MAX_VISIBLE_INLINE_TOOL_ENTRIES,
-              keep: activeTurnInProgress ? "last" : "first",
-              shouldCapEntry: (workEntry) => workEntry.tone === "tool",
-            });
-            const renderChunks = cappedRenderPlan.chunks;
-            const collapseAsSummary = renderChunks.some(isFoldedWorkEntryChunk);
-            const showSummaryBlock =
-              !hasCollapsedWork && collapseAsSummary && display.renderableToolEntries.length > 0;
-            const showToolBlock =
-              !hasCollapsedWork &&
-              !collapseAsSummary &&
-              display.visibleRenderableToolEntries.length > 0;
-            const showStatusBlock = !hasCollapsedWork && display.statusEntries.length > 0;
-            if (!showSummaryBlock && !showToolBlock && !showStatusBlock) return null;
+            const expanded =
+              workGroupId !== null ? (expandedWorkGroupsState[workGroupId] ?? false) : false;
+            const lines = hasCollapsedWork
+              ? []
+              : inlineWorkLines(entries, {
+                  expanded,
+                  keep: activeTurnInProgress ? "last" : "first",
+                });
+            if (lines.length === 0) return null;
             return (
               <div
                 className={cn(
@@ -2476,103 +2385,13 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   placement === "leading" ? "mb-3.5" : "mt-3.5",
                 )}
               >
-                {showSummaryBlock && (
-                  <div className={WORK_ROW_STACK_CLASS_NAME}>
-                    <div className={WORK_ROW_STACK_CLASS_NAME}>
-                      {renderChunks.map((chunk) => {
-                        const summary = chunk.summary;
-                        if (!summary) {
-                          return chunk.entries
-                            .filter((workEntry) => workEntry.tone === "tool")
-                            .map(renderInlineToolRow);
-                        }
-                        const summaryRowKey = `${placement}:${row.message.id}:${chunk.id}`;
-                        return (
-                          <ToolCallGroupSummaryRow
-                            key={`inline-tool-summary:${summaryRowKey}`}
-                            summary={summary}
-                            open={toolGroupSummaryOverrides[summaryRowKey] ?? false}
-                            onToggle={(open) => setToolGroupSummaryOpen(summaryRowKey, open)}
-                            fontSizePx={normalizedChatFontSizePx}
-                            renderChildren={() => (
-                              <div className={WORK_ROW_DISCLOSED_CLASS_NAME}>
-                                {chunk.entries.map(renderInlineToolRow)}
-                              </div>
-                            )}
-                          />
-                        );
-                      })}
-                    </div>
-                    {display.toolGroupId && cappedRenderPlan.hasOverflow && (
-                      <div className="py-0.5">
-                        <button
-                          type="button"
-                          className={cn(
-                            "leading-5 transition-colors duration-150 hover:text-foreground",
-                            MUTED_LABEL_TEXT_CLASS_NAME,
-                          )}
-                          style={{ fontSize: `${normalizedChatFontSizePx}px` }}
-                          onClick={() => handleToggleWorkGroup(display.toolGroupId!)}
-                        >
-                          {display.toolExpanded
-                            ? t("workspace:timeline_showLess")
-                            : t("chat:moreToolCalls", {
-                                value0: cappedRenderPlan.hiddenEntryCount,
-                              })}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {showToolBlock && (
-                  <div className={WORK_ROW_STACK_CLASS_NAME}>
-                    <div className={WORK_ROW_STACK_CLASS_NAME}>
-                      {display.visibleRenderableToolEntries.map(renderInlineToolRow)}
-                    </div>
-                    {display.toolGroupId && display.hasToolOverflow && (
-                      <div className="py-0.5">
-                        <button
-                          type="button"
-                          className={cn(
-                            "leading-5 transition-colors duration-150 hover:text-foreground",
-                            MUTED_LABEL_TEXT_CLASS_NAME,
-                          )}
-                          style={{ fontSize: `${normalizedChatFontSizePx}px` }}
-                          onClick={() => handleToggleWorkGroup(display.toolGroupId!)}
-                        >
-                          {display.toolExpanded
-                            ? t("workspace:timeline_showLess")
-                            : t("chat:moreToolCalls", {
-                                value0: display.hiddenToolCount,
-                              })}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-                {showStatusBlock && (
-                  <div className={WORK_ROW_STACK_CLASS_NAME}>
-                    {display.statusEntries.map((workEntry) => (
-                      <TimelineWorkEntryRow
-                        key={`${placement}-status-row:${row.message.id}:${workEntry.id}`}
-                        workEntry={workEntry}
-                        chatMetaFontSizePx={appTypographyScale.chatMetaPx}
-                        textFontSizePx={normalizedChatFontSizePx}
-                        density="compact"
-                        markdownCwd={markdownCwd}
-                        threadId={threadId}
-                        onImageExpand={onImageExpand}
-                        timestampFormat={timestampFormat}
-                        {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
-                        {...(onOpenAutomation ? { onOpenAutomation } : {})}
-                        {...(computerControlEnabled !== undefined
-                          ? { computerControlEnabled }
-                          : {})}
-                        {...(onEnableComputerControl ? { onEnableComputerControl } : {})}
-                      />
-                    ))}
-                  </div>
-                )}
+                {renderWorkLines(lines, {
+                  summaryKeyPrefix: `${placement}:${row.message.id}`,
+                  renderEntry: renderInlineToolRow,
+                  groupId: workGroupId,
+                  expanded,
+                  overflowLabel: (hiddenCount) => t("chat:moreToolCalls", { value0: hiddenCount }),
+                })}
               </div>
             );
           };
@@ -2580,7 +2399,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
             <>
               {row.turnHeaderRowId === undefined ? renderSettledTurnHeader(row) : null}
               <div className="group min-w-0 py-0.5">
-                {conversationOnly ? null : renderWorkDisplay(leadingWorkDisplay, "leading")}
+                {conversationOnly
+                  ? null
+                  : renderInlineWork(leadingWorkEntries, leadingWorkGroupId, "leading")}
                 {row.message.asyncUserInput ? (
                   <AsyncUserInputCard
                     key={row.message.id}
@@ -2626,7 +2447,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     </InlineVisualEmbedContext.Provider>
                   </div>
                 ) : null}
-                {conversationOnly ? null : renderWorkDisplay(inlineWorkDisplay, "inline")}
+                {conversationOnly
+                  ? null
+                  : renderInlineWork(inlineWorkEntries, inlineWorkGroupId, "inline")}
                 {!conversationOnly && inlineEditedFilesFromTurnSummary.length > 0 && (
                   <div className="mt-2.5 space-y-0.5">
                     {inlineEditedFilesFromTurnSummary.map((file) => (
@@ -2687,8 +2510,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                   if (conversationOnly || !turnSummary || row.assistantTurnInProgress) return null;
                   const checkpointFiles = turnSummary.files;
                   if (checkpointFiles.length === 0) return null;
-                  const fileChangesExpanded =
-                    expandedFileChangesByTurnId[turnSummary.turnId] ?? true;
                   const fileListExpanded = expandedFileListByTurnId[turnSummary.turnId] ?? false;
                   const fileListHasMounted = Object.hasOwn(
                     expandedFileListByTurnId,
@@ -2717,16 +2538,9 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                     value0: checkpointFiles.length,
                     value1: pluralize(checkpointFiles.length, "file"),
                   });
-                  const visibleCheckpointFileCount =
-                    collapsibleHiddenRowCount(checkpointFiles.length, MAX_VISIBLE_CHANGED_FILES) > 0
-                      ? MAX_VISIBLE_CHANGED_FILES
-                      : checkpointFiles.length;
-                  const firstCheckpointFiles = checkpointFiles.slice(0, visibleCheckpointFileCount);
-                  const overflowCheckpointFiles = checkpointFiles.slice(visibleCheckpointFileCount);
-                  const renderCheckpointFileRow = (
-                    file: (typeof checkpointFiles)[number],
-                    withFirstReset: boolean,
-                  ) => {
+                  const firstCheckpointFiles = checkpointFiles.slice(0, MAX_VISIBLE_CHANGED_FILES);
+                  const overflowCheckpointFiles = checkpointFiles.slice(MAX_VISIBLE_CHANGED_FILES);
+                  const renderCheckpointFileRow = (file: (typeof checkpointFiles)[number]) => {
                     // Hoisted out of JSX: a `??` inside an `&&` test makes React Compiler bail out ("Unexpected terminal kind `logical`").
                     const additions = file.additions ?? 0;
                     const deletions = file.deletions ?? 0;
@@ -2741,27 +2555,21 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                         workspaceRoot={workspaceRoot}
                         keybindings={editorKeybindings}
                         availableEditors={installedEditors}
-                        resolvedTheme={resolvedTheme}
                         fontSize={chatTypographyStyle.fontSize}
-                        withFirstReset={withFirstReset}
                         onReview={() => onOpenTurnDiff(turnSummary.turnId, file.path)}
                       />
                     );
                   };
                   return (
-                    <div className="mt-2 mb-1 overflow-hidden rounded-[0.65rem] border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
-                      <div
-                        className={cn(
-                          "flex items-center justify-between gap-3 bg-[color:color-mix(in_srgb,var(--app-user-message-background)_40%,transparent)] px-3 py-1.5",
-                          fileChangesExpanded &&
-                            "border-b border-[color:var(--color-border-light)]",
-                        )}
-                      >
+                    <div className="my-3 overflow-hidden rounded-xl border border-[color:var(--color-border-light)] dark:border-[color:color-mix(in_srgb,var(--color-border-light)_55%,transparent)]">
+                      <div className="flex items-center justify-between gap-3 border-b border-[color:var(--color-border-light)] px-2.5 py-2">
                         <div className="flex min-w-0 items-center gap-2.5">
-                          <ChangesIcon className="size-3.5 shrink-0 text-[var(--color-text-foreground-tertiary)]" />
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted">
+                            <ChangesIcon className="size-4 text-muted-foreground" />
+                          </span>
                           <div className="min-w-0">
                             <div
-                              className="truncate font-normal text-foreground"
+                              className="truncate font-medium text-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                             >
                               {editedFilesLabel}
@@ -2779,77 +2587,55 @@ export const MessagesTimeline = memo(function MessagesTimeline({
                             ) : null}
                           </div>
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-3">
                           {canUndo && (
                             <button
                               type="button"
-                              className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
+                              className="flex items-center gap-1 text-foreground transition-colors hover:text-muted-foreground"
                               style={{ fontSize: chatTypographyStyle.fontSize }}
                               onClick={() => onUndoTurnFiles(checkpointTurnCounts)}
                             >
                               {t("workspace:toast_undo")}
-                              <Undo2Icon className="size-3" />
+                              <Undo2Icon className="size-3.5" />
                             </button>
                           )}
                           <ReviewChangesButton
+                            label={t("chat:viewChanges")}
+                            className="py-1"
                             style={{ fontSize: chatTypographyStyle.fontSize }}
                             onClick={() => onOpenTurnDiff(turnSummary.turnId)}
                           />
-                          <button
-                            type="button"
-                            className="inline-flex items-center justify-center rounded-md p-1 text-[var(--color-text-foreground-tertiary)] transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-muted-foreground"
-                            aria-expanded={fileChangesExpanded}
-                            aria-label={
-                              fileChangesExpanded
-                                ? t("chat:timeline_collapseChangedFilesList")
-                                : t("chat:timeline_expandChangedFilesList")
-                            }
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              if (!fileChangesExpanded && isTailContentRow) {
-                                scrollTailExpansionToEnd();
-                              }
-                              toggleFileChangesExpanded(turnSummary.turnId);
-                            }}
-                            data-scroll-anchor-ignore={isTailContentRow ? true : undefined}
-                          >
-                            <DisclosureChevron
-                              open={fileChangesExpanded}
-                              className="dark:text-[var(--color-text-foreground-tertiary)]"
-                            />
-                          </button>
                         </div>
                       </div>
-                      <DisclosureRegion open={fileChangesExpanded}>
-                        {firstCheckpointFiles.map((file) => renderCheckpointFileRow(file, true))}
-                        {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
-                          <DisclosureRegion open={fileListExpanded}>
-                            {overflowCheckpointFiles.map((file) =>
-                              renderCheckpointFileRow(file, false),
-                            )}
-                          </DisclosureRegion>
-                        ) : null}
-                        {overflowCheckpointFiles.length > 0 ? (
-                          <button
-                            type="button"
-                            className="flex w-full items-center justify-start gap-1.5 border-t border-[color:var(--color-border-light)] bg-transparent px-3 py-2 font-system-ui font-normal text-muted-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground"
-                            style={{ fontSize: chatTypographyStyle.fontSize }}
-                            aria-expanded={fileListExpanded}
-                            onClick={() => toggleFileListExpanded(turnSummary.turnId)}
-                          >
-                            <DisclosureChevron open={fileListExpanded} />
-                            <span>
-                              {fileListExpanded
-                                ? t("workspace:timeline_showLess")
-                                : t("chat:showMore2", {
-                                    value0: overflowCheckpointFiles.length,
-                                    value1: pluralize(overflowCheckpointFiles.length, "file"),
-                                  })}
-                            </span>
-                          </button>
-                        ) : null}
-                      </DisclosureRegion>
+                      {firstCheckpointFiles.map(renderCheckpointFileRow)}
+                      {overflowCheckpointFiles.length > 0 && fileListHasMounted ? (
+                        <DisclosureRegion open={fileListExpanded}>
+                          {overflowCheckpointFiles.map(renderCheckpointFileRow)}
+                        </DisclosureRegion>
+                      ) : null}
+                      {overflowCheckpointFiles.length > 0 ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-start gap-1.5 bg-transparent px-2.5 py-1.5 font-system-ui font-normal text-foreground transition-colors hover:bg-[var(--color-background-button-secondary-hover)]"
+                          style={{ fontSize: chatTypographyStyle.fontSize }}
+                          aria-expanded={fileListExpanded}
+                          onClick={() => toggleFileListExpanded(turnSummary.turnId)}
+                        >
+                          <span>
+                            {fileListExpanded
+                              ? t("workspace:timeline_showLess")
+                              : t("chat:showMore2", {
+                                  value0: overflowCheckpointFiles.length,
+                                  value1: pluralize(overflowCheckpointFiles.length, "file"),
+                                })}
+                          </span>
+                          <DisclosureChevron
+                            direction="down"
+                            open={fileListExpanded}
+                            className="text-foreground"
+                          />
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })()}
@@ -3076,7 +2862,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,
@@ -3100,7 +2885,6 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       editingUserMessageId,
       enteringMessageRowIds,
       expandedCollapsedWork,
-      expandedFileChangesByTurnId,
       expandedFileListByTurnId,
       expandedUserMessagesById,
       expandedWorkGroupsState,
@@ -3127,6 +2911,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     scrollbarElementRef.current = scroller;
     let hoveringEdge = false;
     let cachedRightEdge: number | null = null;
+    const insideTransformedCanvas = scroller.closest("[data-infinity-world]") !== null;
     const measureRightEdge = () => {
       cachedRightEdge = scroller.getBoundingClientRect().right;
     };
@@ -3142,22 +2927,28 @@ export const MessagesTimeline = memo(function MessagesTimeline({
         scroller.removeAttribute("data-chat-scrollbar-edge");
       }
     };
+    const handlePointerEnter = () => {
+      measureRightEdge();
+    };
     const handlePointerMove = (event: PointerEvent) => {
       if (event.pointerType === "touch") return;
-      if (cachedRightEdge === null) {
+      if (cachedRightEdge === null || insideTransformedCanvas) {
         measureRightEdge();
       }
       setEdgeHover(event.clientX >= (cachedRightEdge ?? 0) - 20);
     };
     const handlePointerLeave = () => {
+      cachedRightEdge = null;
       setEdgeHover(false);
     };
     window.addEventListener("resize", measureRightEdge, { passive: true });
+    scroller.addEventListener("pointerenter", handlePointerEnter, { passive: true });
     scroller.addEventListener("pointermove", handlePointerMove, { passive: true });
     scroller.addEventListener("pointerleave", handlePointerLeave, { passive: true });
     return () => {
       resizeObserver?.disconnect();
       window.removeEventListener("resize", measureRightEdge);
+      scroller.removeEventListener("pointerenter", handlePointerEnter);
       scroller.removeEventListener("pointermove", handlePointerMove);
       scroller.removeEventListener("pointerleave", handlePointerLeave);
       scroller.removeAttribute("data-chat-scrollbar-edge");
@@ -3192,7 +2983,14 @@ export const MessagesTimeline = memo(function MessagesTimeline({
           // LegendList caches rendered rows, so every local expansion map that changes row content must go through extraData.
           extraData={timelineExtraData}
           // Keyed off the inherited anchor, not `tailAnchorSlideInFlight`: LegendList re-targets the end on each data change while that is true.
-          initialScrollAtEnd={tailAnchorMessageId === null || hasInheritedTailAnchor}
+          {...(readingTarget && readingIndex >= 0
+            ? {
+                initialScrollIndex: {
+                  index: readingIndex,
+                  viewOffset: readingTarget.viewOffset,
+                },
+              }
+            : { initialScrollAtEnd: tailAnchorMessageId === null || hasInheritedTailAnchor })}
           {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
           maintainScrollAtEnd={followLiveOutput && !tailAnchorSlideInFlight}
           maintainScrollAtEndThreshold={
@@ -3245,37 +3043,6 @@ type SettledTurnCollapseTimer = {
   closeFrame: number | null;
   cleanupTimeout: number | null;
 };
-
-function useTimelineRows(
-  input: MessagesTimelineRowsInput,
-  scopeKey: string | undefined,
-): MessagesTimelineRow[] {
-  const rowsCacheRef = useRef<TimelineRowsCache>({
-    derivation: null,
-    stable: { byId: new Map<string, MessagesTimelineRow>(), result: [] },
-  });
-
-  return useMemo(() => reconcileTimelineRows(rowsCacheRef, input, scopeKey), [input, scopeKey]);
-}
-
-type TimelineRowsCache = {
-  derivation: MessagesTimelineRowsCache | null;
-  stable: StableMessagesTimelineRowsState;
-};
-
-// The caches read and rewrite their ref during the memo, which React Compiler rejects; a module helper (not compiled) holds that.
-function reconcileTimelineRows(
-  rowsCacheRef: RefObject<TimelineRowsCache>,
-  input: MessagesTimelineRowsInput,
-  scopeKey: string | undefined,
-): MessagesTimelineRow[] {
-  const cache = rowsCacheRef.current;
-  const derivation = deriveMessagesTimelineRowsIncremental(input, cache.derivation, scopeKey);
-  const stable = computeStableMessagesTimelineRows(derivation.rows, cache.stable);
-  cache.derivation = derivation.cache;
-  cache.stable = stable;
-  return stable.result;
-}
 
 function sameTimelineStructure(
   previous: readonly MessagesTimelineRow[],

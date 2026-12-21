@@ -521,6 +521,13 @@ import type {
   StatsGetUsageAnalyticsInput,
   StatsGetUsageAnalyticsResult,
 } from "./stats";
+import type {
+  ServerCleanStorageInput,
+  ServerGetStorageUsageInput,
+  ServerGetWorktreeFoldersInput,
+  ServerStorageUsage,
+  ServerWorktreeFolders,
+} from "./storage";
 import type { BrowserAnnotationMethods } from "./browserAnnotations";
 import {
   type KeybindingCommand,
@@ -816,6 +823,9 @@ export interface DesktopNotificationInput {
   icon?: string;
 }
 
+/** A sideways three-finger swipe on the desktop window (macOS). */
+export type DesktopWindowSwipeDirection = "left" | "right";
+
 export interface DesktopWindowState {
   isMaximized: boolean;
   isFullscreen: boolean;
@@ -907,13 +917,59 @@ export interface DesktopNotchIslandSnapshot {
 }
 
 /** One line of the chat the island has open: a message, or a line of work. */
+export type DesktopNotchIslandChatItemKind =
+  | "user"
+  | "assistant"
+  | "narration"
+  | "tool"
+  | "group"
+  | "turn"
+  | "more"
+  | "note"
+  | "working"
+  | "detail";
+
+/** How to draw a `detail` line, whose `text` is the content of one block of an opened tool call. */
+export interface DesktopNotchIslandChatDetail {
+  /** `fields` holds one `label<tab>value` per line; `files` one path per line. */
+  readonly format: "code" | "diff" | "fields" | "files" | "text";
+  readonly title?: string;
+  readonly header?: string;
+  readonly tone?: "error" | "added" | "removed";
+  readonly badge?: string;
+  readonly warning?: string;
+}
+
 export interface DesktopNotchIslandChatItem {
   readonly id: string;
-  readonly kind: "user" | "assistant" | "tool";
+  readonly kind: DesktopNotchIslandChatItemKind;
   readonly text: string;
   /** A line of work's leading glyph, as a key into the chat's `icons`. */
   readonly icon?: string;
+  readonly failure?: string;
+  readonly running?: string;
+  readonly added?: number;
+  readonly removed?: number;
+  /** Present on lines the user can open or close; the page holds the state. */
+  readonly open?: boolean;
+  readonly nested?: true;
+  /** Epoch milliseconds; the island ticks the elapsed time itself. */
+  readonly startedAt?: number;
+  readonly rule?: true;
+  readonly shimmer?: true;
+  readonly detail?: DesktopNotchIslandChatDetail;
 }
+
+/**
+ * What one transcript may carry. The page trims to it because it knows which fold headers to
+ * keep; main enforces it. The total keeps one line well under the helper's 256 KB stdin limit.
+ */
+export const NOTCH_ISLAND_CHAT_LIMITS = {
+  items: 120,
+  messageLength: 4_000,
+  detailLength: 8_000,
+  totalLength: 48_000,
+} as const;
 
 /** What the agent is waiting on in that chat, answered from the island with Allow or Deny. */
 export interface DesktopNotchIslandChatApproval {
@@ -952,6 +1008,12 @@ export type DesktopNotchIslandChatCommand =
       readonly decision: "accept" | "decline";
     }
   | { readonly type: "stop"; readonly threadId: string }
+  | {
+      readonly type: "toggle";
+      readonly threadId: string;
+      readonly itemId: string;
+      readonly open: boolean;
+    }
   /** Pop out: the island's chat moves into the mini chat window the page opens. */
   | { readonly type: "popout"; readonly threadId: string };
 
@@ -1287,6 +1349,16 @@ export interface DesktopBridge {
     onLevel: (listener: (level: number) => void) => () => void;
   };
   onMenuAction: (listener: (action: string) => void) => () => void;
+  /**
+   * A three-finger swipe sideways on the window: macOS desktop app only (Electron's `swipe`),
+   * and only when Trackpad › "Swipe between pages" uses two or three fingers and full-screen
+   * apps use four. Absent on Windows, Linux, the browser and builds that predate it.
+   */
+  onWindowSwipe?: (listener: (direction: DesktopWindowSwipeDirection) => void) => () => void;
+  /**
+   * Mirrors the user's keybindings onto the native menu accelerators. Absent on
+   * builds that predate it; until a window reports, the menu keeps its defaults.
+   */
   setMenuShortcuts?: (shortcuts: DesktopMenuShortcuts) => Promise<void>;
   setAttentionBadgeCount?: (count: number) => void;
   /**
@@ -1409,8 +1481,12 @@ export interface NativeApi {
     searchEntries: (input: ProjectSearchEntriesInput) => Promise<ProjectSearchEntriesResult>;
     searchLocalEntries: (
       input: ProjectSearchLocalEntriesInput,
+      options?: { readonly signal?: AbortSignal },
     ) => Promise<ProjectSearchLocalEntriesResult>;
-    searchContent: (input: ProjectSearchContentInput) => Promise<ProjectSearchContentResult>;
+    searchContent: (
+      input: ProjectSearchContentInput,
+      options?: { readonly signal?: AbortSignal },
+    ) => Promise<ProjectSearchContentResult>;
     prewarmSearchIndex: (
       input: ProjectPrewarmSearchIndexInput,
     ) => Promise<ProjectPrewarmSearchIndexResult>;
@@ -1564,6 +1640,9 @@ export interface NativeApi {
     refreshProviders: () => Promise<ServerRefreshProvidersResult>;
     updateProvider: (input: ServerProviderUpdateInput) => Promise<ServerProviderUpdateResult>;
     listWorktrees: () => Promise<ServerListWorktreesResult>;
+    getStorageUsage: (input: ServerGetStorageUsageInput) => Promise<ServerStorageUsage>;
+    getWorktreeFolders: (input: ServerGetWorktreeFoldersInput) => Promise<ServerWorktreeFolders>;
+    cleanStorage: (input: ServerCleanStorageInput) => Promise<ServerStorageUsage>;
     listLocalServers: () => Promise<ServerListLocalServersResult>;
     stopLocalServer: (input: ServerStopLocalServerInput) => Promise<ServerStopLocalServerResult>;
     getProviderUsageSnapshot: (

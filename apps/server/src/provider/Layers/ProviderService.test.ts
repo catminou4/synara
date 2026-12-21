@@ -1967,7 +1967,7 @@ adapterConfirmedFreshRouting.layer("ProviderServiceLive resume confirmation", (i
 const deletedRouting = makeProviderServiceLayer();
 
 const makeRegistrySwitchLayer = (
-  driver: "pi" | "antigravity",
+  driver: "pi" | "antigravity" | "claudeAgent",
   source: ProviderAdapterShape<ProviderAdapterError>,
   replacement: ProviderAdapterShape<ProviderAdapterError>,
   settingsLayer: ReturnType<typeof ServerSettingsService.layerTest>,
@@ -2018,6 +2018,63 @@ const makeRegistrySwitchLayer = (
   );
   return Layer.mergeAll(serviceLayer, directoryLayer, settingsLayer);
 };
+
+it.effect(
+  "rotates the Claude generation and binds a prepared summary before dispatching once",
+  () => {
+    const source = makeFakeCodexAdapter("claudeAgent");
+    const threadId = asThreadId("prepared-claude");
+    const instanceId = asProviderInstanceId("claude_work");
+    const modelSelection = {
+      provider: "claudeAgent" as const,
+      model: "claude-sonnet-4-6",
+      instanceId,
+    };
+    const launch = {
+      threadId,
+      modelSelection,
+      provider: "claudeAgent" as const,
+      providerInstanceId: instanceId,
+      runtimeMode: "full-access" as const,
+    };
+    const settingsLayer = ServerSettingsService.layerTest({
+      backgroundCompactionEnabled: true,
+      providerInstances: { [instanceId]: { driver: "claudeAgent", enabled: true } },
+    });
+    const prepareClaudeCompactionSwap = vi.fn((_input: ProviderSendTurnInput, _expected: string) =>
+      Effect.succeed((generation: string) =>
+        source.startSession({
+          ...launch,
+          lifecycleGeneration: generation,
+          resumeCursor: { resume: "summary" },
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, launch);
+      const binding = () => directory.getBinding(threadId).pipe(Effect.map(Option.getOrThrow));
+      const first = yield* binding();
+      const input = { threadId, input: "continue", modelSelection, attachments: [] };
+      yield* provider.sendTurn(input, { usePreparedClaudeCompaction: true });
+      const resumed = yield* binding();
+      assert.equal(prepareClaudeCompactionSwap.mock.calls[0]?.[1], first.lifecycleGeneration);
+      assert.notEqual(resumed.lifecycleGeneration, first.lifecycleGeneration);
+      assert.deepEqual(resumed.resumeCursor, { resume: "summary" });
+      assert.equal(source.sendTurn.mock.calls.length, 1);
+    }).pipe(
+      Effect.provide(
+        makeRegistrySwitchLayer(
+          "claudeAgent",
+          { ...source.adapter, prepareClaudeCompactionSwap },
+          makeFakeCodexAdapter("droid").adapter,
+          settingsLayer,
+        ),
+      ),
+    );
+  },
+);
 
 for (const driver of ["pi", "antigravity"] as const) {
   for (const sourceState of ["enabled", "disabled", "deleted"] as const) {
@@ -6364,6 +6421,54 @@ routing.layer("ProviderServiceLive routing", (it) => {
       });
       assert.deepEqual(routing.codex.interruptTurn.mock.calls, [
         [threadId, asTurnId("turn-thread-exact-interrupt"), undefined],
+      ]);
+    }),
+  );
+
+  it.effect("targets the review continuation after a late abort of its predecessor", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("thread-review-continuation");
+      const continuation = asTurnId("turn-review-next");
+      yield* provider.startSession(threadId, {
+        provider: "codex",
+        threadId,
+        runtimeMode: "full-access",
+      });
+      yield* routing.codex.waitForRuntimeSubscribers();
+      const first = yield* provider.startReview({
+        threadId,
+        target: { type: "uncommittedChanges" },
+      });
+      const abortId = asEventId("review-abort-old");
+      const abortPublished = yield* provider.streamEvents.pipe(
+        Stream.filter((event) => event.eventId === abortId),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      routing.codex.emit({
+        type: "turn.started",
+        eventId: asEventId("review-start-next"),
+        provider: "codex",
+        createdAt: "2026-07-21T09:00:00.000Z",
+        threadId,
+        turnId: continuation,
+        payload: { reviewContinuationOf: first.turnId },
+      });
+      routing.codex.emit({
+        type: "turn.aborted",
+        eventId: abortId,
+        provider: "codex",
+        createdAt: "2026-07-21T09:00:01.000Z",
+        threadId,
+        turnId: first.turnId,
+        payload: { reason: "previous review ended" },
+      });
+      yield* Fiber.join(abortPublished);
+      routing.codex.interruptTurn.mockClear();
+      yield* provider.interruptTurn({ threadId, turnId: first.turnId });
+      assert.deepEqual(routing.codex.interruptTurn.mock.calls, [
+        [threadId, continuation, undefined],
       ]);
     }),
   );

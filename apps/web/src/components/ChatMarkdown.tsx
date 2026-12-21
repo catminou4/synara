@@ -29,7 +29,6 @@ import React, {
   lazy,
   memo,
   Suspense,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -45,6 +44,8 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { copyTextToClipboard, useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { resolveDiffThemeName, type DiffThemeName } from "../lib/diffTheme";
+import { fnv1a32 } from "../lib/diffTheme";
+import { registerIdleCacheReclaimer } from "../lib/rendererIdleCacheRegistry";
 import { LRUCache } from "../lib/lruCache";
 import { dedentCode, parseCodeFenceInfo, type CodeFenceInfo } from "../lib/codeFence";
 import {
@@ -108,6 +109,7 @@ import {
   parseComposerChipSegment,
 } from "../lib/remarkComposerChips";
 import { IconButton } from "./ui/icon-button";
+import { Skeleton } from "./ui/skeleton";
 import {
   applyActiveChatFindMatch,
   normalizeFindQuery,
@@ -133,6 +135,17 @@ const MARKDOWN_EXTERNAL_LINK_CLASS_NAME =
 const MARKDOWN_EXTERNAL_LINK_ICON_CLASS_NAME = `${COMPOSER_INLINE_CHIP_TOKEN_ICON_CLASS_NAME} ${COMPOSER_INLINE_CHIP_ICON_LABEL_GAP_CLASS_NAME}`;
 // Mermaid is heavy and only fences that need it should download it.
 const LazyMermaidDiagram = lazy(() => import("./MermaidDiagram"));
+
+// A diagram keeps its card while it renders, so the source fence does not flash first.
+function MermaidDiagramSkeleton() {
+  const { t } = useTranslation();
+  return (
+    <div className="flex justify-center p-3">
+      <Skeleton className="h-28 w-full max-w-[28rem]" />
+      <span className="sr-only">{t("chat:mermaidRendering")}</span>
+    </div>
+  );
+}
 
 function isExternalHttpHref(href: string | undefined): href is string {
   return typeof href === "string" && EXTERNAL_HTTP_HREF_PATTERN.test(href);
@@ -236,6 +249,24 @@ const parsedMarkdownCache = new LRUCache<readonly ReactNode[]>(
   PARSED_MARKDOWN_CACHE_MAX_BYTES,
 );
 
+registerIdleCacheReclaimer(() => {
+  parsedMarkdownCache.clear();
+});
+
+function secondaryTextHash32(text: string): number {
+  let hash = 0x9e3779b9;
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x85ebca6b);
+  }
+  return hash >>> 0;
+}
+
+function createParsedMarkdownCacheKey(scope: string, text: string): string {
+  // Compact 64-bit dual-hash key avoids pinning up to 64 KB raw markdown strings as uncounted Map keys.
+  return `${scope}\u0000${text.length}\u0000${fnv1a32(text).toString(36)}:${secondaryTextHash32(text).toString(36)}`;
+}
+
 export function getSharedParseCacheSizeForTests(): number {
   return parsedMarkdownCache.size;
 }
@@ -274,7 +305,7 @@ function parseMarkdownBlock(
   ) {
     return parseMarkdownBlockUncached(block, options);
   }
-  const cacheKey = `${options.parseCacheScope}\u0000${block.text}`;
+  const cacheKey = createParsedMarkdownCacheKey(options.parseCacheScope, block.text);
   const cached = parsedMarkdownCache.get(cacheKey);
   if (cached !== null) return cached;
   const children = parseMarkdownBlockUncached(block, options);
@@ -1713,6 +1744,7 @@ const MARKDOWN_COMPONENTS: Components = {
     const rendersDiagram =
       fence.language.toLowerCase() === "mermaid" &&
       !fence.isFileReference &&
+      code.trim().length > 0 &&
       !isStreaming &&
       !chatFindActive &&
       code.length <= MAX_MERMAID_DIAGRAM_LENGTH;
@@ -1727,11 +1759,12 @@ const MARKDOWN_COMPONENTS: Components = {
       >
         {rendersDiagram ? (
           <CodeHighlightErrorBoundary fallback={highlightedFallback}>
-            <Suspense fallback={highlightedFallback}>
+            <Suspense fallback={<MermaidDiagramSkeleton />}>
               <LazyMermaidDiagram
                 code={code}
                 theme={resolvedTheme === "dark" ? "dark" : "light"}
                 fallback={highlightedFallback}
+                pending={<MermaidDiagramSkeleton />}
               />
             </Suspense>
           </CodeHighlightErrorBoundary>
@@ -1989,9 +2022,10 @@ function ChatMarkdown({
     }
     return aliases;
   }, [imageAttachments, isUserVariant]);
+  const smoothedText = useSmoothStreamedText(text, isStreaming);
   // A fresh array per streamed token would rebuild the render context and re-render every link and code node.
   const extractedAbsoluteFilePaths = useStableValue(
-    useMemo(() => extractAbsoluteFilesystemPaths(text), [text]),
+    useMemo(() => extractAbsoluteFilesystemPaths(smoothedText), [smoothedText]),
     stringArraysEqual,
   );
   const knownAbsoluteFilePaths = useMemo(() => {
@@ -2003,7 +2037,6 @@ function ChatMarkdown({
     }
     return [...new Set([...(knownAbsoluteFilePathsProp ?? []), ...extractedAbsoluteFilePaths])];
   }, [extractedAbsoluteFilePaths, knownAbsoluteFilePathsProp]);
-  const smoothedText = useSmoothStreamedText(text, isStreaming);
   // The user variant has no math, so its text stays byte-for-byte as typed; table repair runs first so find offsets match.
   const sourceText = useMemo(
     () => (isUserVariant || !text.includes("|") ? text : repairMarkdownTableDelimiters(text)),
@@ -2023,10 +2056,7 @@ function ChatMarkdown({
       ? protectLiteralMarkdownDollars(repairedText)
       : { text: repairedText, hasMath: false };
   }, [isUserVariant, smoothedText, text, sourceText]);
-  const deferredMarkdown = useDeferredValue(normalizedMarkdown);
-  const { text: renderedText, hasMath: needsMathPlugins } = isStreaming
-    ? deferredMarkdown
-    : normalizedMarkdown;
+  const { text: renderedText, hasMath: needsMathPlugins } = normalizedMarkdown;
   // Authored HTML previews go through rehype-raw, which re-parses positions, and are never streamed.
   const splitBlocks = isStreaming && !isUserVariant && !parseHtml;
   const [mathPlugins, setMathPlugins] = useState<MathPluginsBundle | null>(() => cachedMathPlugins);

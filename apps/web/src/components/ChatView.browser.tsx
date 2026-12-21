@@ -44,7 +44,7 @@ import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { HttpResponse, http, ws } from "msw";
 import { setupWorker } from "msw/browser";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import React, { Profiler, type ProfilerOnRenderCallback } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -97,6 +97,7 @@ import { useKanbanUiStore } from "../kanbanUiStore";
 import { setThreadDetailResumeCursor } from "../threadDetailResumeCursors";
 import { resetHomeChatProjectPrewarmStateForTests } from "../lib/chatProjects";
 import { hasReconciledServerProviderStatuses } from "../lib/serverReactQuery";
+import { INFINITY_ANNOUNCEMENT_STORAGE_KEY } from "./infinity/InfinityAnnouncement";
 import { getRouter } from "../router";
 import { showContextMenuFallback } from "../contextMenuFallback";
 import { useRightDockStore } from "../rightDockStore";
@@ -2783,6 +2784,7 @@ describe("ChatView transcript geometry (full app)", () => {
     attachmentUploadBarrier = null;
     attachmentCancelBarrier = null;
     localStorage.clear();
+    localStorage.setItem(INFINITY_ANNOUNCEMENT_STORAGE_KEY, JSON.stringify({ acknowledged: true }));
     sessionStorage.clear();
     useOpenThreadTabsStore.setState({ threadIds: [] });
     useRightDockStore.setState({ dockStateByThreadId: {} });
@@ -8910,13 +8912,26 @@ describe("ChatView transcript geometry (full app)", () => {
   });
 
   it("creates a branch without sending the draft from the composer tray", async () => {
+    useComposerDraftStore.setState({
+      draftThreadsByThreadId: {
+        [THREAD_ID]: {
+          projectId: PROJECT_ID,
+          createdAt: NOW_ISO,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          entryPoint: "chat",
+          branch: null,
+          worktreePath: null,
+          envMode: "local",
+        },
+      },
+      projectDraftThreadIdByProjectId: {
+        [PROJECT_ID]: THREAD_ID,
+      },
+    });
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
-      initialEntry: `/${THREAD_ID}?view=editor`,
-      snapshot: createSnapshotForTargetUser({
-        targetMessageId: "msg-user-create-branch-with-draft" as MessageId,
-        targetText: "existing message",
-      }),
+      snapshot: createDraftOnlySnapshot(),
     });
     const git = readNativeApi()!.git;
     const createBranch = vi.spyOn(git, "createBranch").mockResolvedValue(undefined);
@@ -8929,9 +8944,11 @@ describe("ChatView transcript geometry (full app)", () => {
       await expect.element(page.getByRole("button", { name: "Send message" })).toBeEnabled();
       const trigger = await waitForElement(
         () =>
-          document.querySelector<HTMLButtonElement>(
-            '[data-chat-composer-status-row] button[data-slot="combobox-trigger"]',
-          ),
+          Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              '[data-empty-landing-controls] button[data-slot="combobox-trigger"]',
+            ),
+          ).find((button) => button.textContent?.includes("main")) ?? null,
         "Unable to find the composer branch selector.",
       );
       await vi.waitFor(() => expect(trigger.disabled).toBe(false));
@@ -9675,49 +9692,58 @@ describe("ChatView transcript geometry (full app)", () => {
     }
   });
 
-  it("keeps composer extras and plan mode usable in a narrow editor chat with a long branch", async () => {
-    const longBranch =
-      "feature/verify-the-composer-in-a-very-narrow-editor-sidebar-with-a-long-branch-name";
-    const snapshot = createSnapshotForTargetUser({
-      targetMessageId: MessageId.makeUnsafe("msg-narrow-composer-branch"),
-      targetText: "Narrow editor composer",
-    });
-    const mounted = await mountChatView({
-      viewport: { ...DEFAULT_VIEWPORT, width: 1280, height: 720 },
-      strictMode: true,
-      snapshot: {
-        ...snapshot,
-        threads: snapshot.threads.map((thread) => ({
-          ...thread,
-          modelSelection: {
-            provider: "claudeAgent",
-            model: "claude-sonnet-4-6",
-            options: { effort: "high" },
-          },
-          session: { ...thread.session!, providerName: "claudeAgent" },
-        })),
-      },
-      initialEntry: `/${THREAD_ID}?view=editor`,
-      configureFixture: (state) => {
-        state.gitBranchByCwd["/repo/project"] = longBranch;
-      },
-    });
-    try {
-      await waitForComposerEditor();
-      const row = document.querySelector<HTMLElement>("[data-chat-composer-status-row]")!;
-      const branch = row.querySelector<HTMLElement>('[data-slot="combobox-trigger"]')!;
-      await vi.waitFor(() => expect(branch.textContent).toContain(longBranch));
-      await userEvent.fill(page.getByTestId("composer-editor"), "Bozza breve");
-      await page.getByRole("button", { name: "Composer extras", exact: true }).click();
-      await expect
-        .element(page.getByRole("option", { name: "Files and folders", exact: true }))
-        .toBeVisible();
-      await page.getByRole("option", { name: "Plan mode Turn plan mode on", exact: true }).click();
-      await expect.element(page.getByRole("button", { name: "Plan", exact: true })).toBeVisible();
-    } finally {
-      await mounted.cleanup();
-    }
-  });
+  it.each(["editor", "embedded"] as const)(
+    "shows only permission and model under a started chat without an environment panel (%s)",
+    async (surface) => {
+      const EmbeddedChat = () => (
+        <DeferredChatView
+          threadId={THREAD_ID}
+          hideHeader
+          paneScopeId="embedded-chat"
+          deferMount={false}
+          surfaceMode="split"
+          isFocusedPane
+          panelState={EMBEDDED_CHAT_PANEL_STATE}
+          onToggleDiff={noopChatSurfaceAction}
+          onToggleBrowser={noopChatSurfaceAction}
+          onOpenBrowserUrl={noopChatSurfaceAction}
+          onOpenTurnDiff={noopChatSurfaceAction}
+        />
+      );
+      const mounted = await mountChatView({
+        viewport: { ...DEFAULT_VIEWPORT, width: surface === "editor" ? 1280 : 440, height: 720 },
+        strictMode: true,
+        snapshot: createSnapshotForTargetUser({
+          targetMessageId: MessageId.makeUnsafe("msg-composer-without-workspace"),
+          targetText: "Composer without workspace controls",
+        }),
+        ...(surface === "editor"
+          ? { initialEntry: `/${THREAD_ID}?view=editor` }
+          : { routeComponent: EmbeddedChat }),
+      });
+      try {
+        await waitForComposerEditor();
+        const gitReady = () =>
+          mounted.router.options.context.queryClient.getQueryData(
+            gitQueryKeys.branches("/repo/project"),
+          );
+        await vi.waitFor(() => expect(gitReady()).toMatchObject({ isRepo: true }));
+        await waitForLayout();
+        const row = document.querySelector<HTMLElement>("[data-chat-composer-status-row]")!;
+        expect(row.textContent).toContain("Full access");
+        expect(row.querySelector("[data-composer-model-label]")).not.toBeNull();
+        expect(row.textContent).not.toContain("Local");
+        expect(row.querySelector('[data-slot="combobox-trigger"]')).toBeNull();
+        await page.getByRole("button", { name: "Composer extras", exact: true }).click();
+        await page
+          .getByRole("option", { name: "Plan mode Turn plan mode on", exact: true })
+          .click();
+        await expect.element(page.getByRole("button", { name: "Plan", exact: true })).toBeVisible();
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("protects typed drafts while preserving history browsing from an empty composer", async () => {
     const mounted = await mountChatView({
@@ -9753,6 +9779,58 @@ describe("ChatView transcript geometry (full app)", () => {
       expect(editor.textContent).toBe("filler user message 21 edited");
     } finally {
       await mounted.cleanup();
+    }
+  });
+
+  it("releases replaced tool output across chat switches and reconnects", async () => {
+    const snapshot = addThreadToSnapshot(
+      createSnapshotForTargetUser({
+        targetMessageId: MessageId.makeUnsafe("msg-focus-retention"),
+        targetText: "focus retention",
+      }),
+      OTHER_THREAD_ID,
+    );
+    const mounted = await mountChatView({ viewport: DEFAULT_VIEWPORT, snapshot });
+    const first = snapshot.threads[0]!;
+    const other = snapshot.threads[1]!;
+    const sync = (status: "starting" | "ready", toolOnly = false) => {
+      fixture.snapshot = {
+        ...snapshot,
+        snapshotSequence: fixture.snapshot.snapshotSequence + 1,
+        threads: [
+          {
+            ...first,
+            session: { ...first.session!, status },
+            // A shared messages array would keep the previous thread alive through the derivation cache.
+            messages: toolOnly ? [] : first.messages,
+            activities: toolOnly
+              ? [makeActivity({ id: "tool", payload: { output: "result" } })]
+              : [],
+          },
+          { ...other, session: { ...other.session!, status } },
+        ],
+      };
+      flushSync(() => useStore.getState().syncServerReadModel(fixture.snapshot));
+    };
+    try {
+      await waitForComposerEditor();
+      sync("ready");
+      await waitForLayout();
+      sync("starting", true);
+      const activity = new WeakRef(useStore.getState().activityByThreadId![THREAD_ID]!.tool!);
+      for (const threadId of [OTHER_THREAD_ID, THREAD_ID, OTHER_THREAD_ID, THREAD_ID]) {
+        await mounted.router.navigate({ to: "/$threadId", params: { threadId } });
+        await waitForLayout();
+        sync(threadId === THREAD_ID ? "starting" : "ready");
+      }
+      await waitForLayout();
+      expect(useStore.getState().activityByThreadId?.[THREAD_ID]?.tool).toBeUndefined();
+      const protocol = cdp() as { send(method: "HeapProfiler.collectGarbage"): Promise<void> };
+      await protocol.send("HeapProfiler.collectGarbage");
+      expect(activity.deref()).toBeUndefined();
+    } finally {
+      await mounted.cleanup();
+      useStore.setState(useStore.getInitialState(), true);
     }
   });
 
@@ -14040,9 +14118,13 @@ describe("ChatView transcript geometry (full app)", () => {
           ),
         );
         await mounted.router.navigate({ to: "/$threadId", params: { threadId: THREAD_ID } });
+        await expect
+          .element(page.getByTestId("composer-editor"))
+          .toHaveTextContent("Keep my retry");
         const send = await waitForSendButton();
         await vi.waitFor(() => expect(send.disabled).toBe(false));
         send.click();
+        await deleting;
         await vi.waitFor(() => {
           expect(serverDeleted).toBe(true);
           const fresh = ThreadId.makeUnsafe(mounted.router.state.location.pathname.slice(1));

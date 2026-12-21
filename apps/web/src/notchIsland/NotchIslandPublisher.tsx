@@ -6,10 +6,10 @@
 
 import type { DesktopNotchIslandSnapshot } from "@synara/contracts";
 import { PROVIDER_GLYPHS } from "@synara/profile-ui/provider-icon";
-import { useEffect, useMemo, useRef } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import { useEffect, useMemo } from "react";
 
 import { useAppSettings } from "../appSettings";
+import { renderStaticMarkup } from "../lib/renderStaticMarkup";
 import { groupInboxThreads } from "../components/inbox/inbox.logic";
 import { useActivityThreads } from "../hooks/useActivityThreads";
 import { useDismissedThreadStatusKeys } from "../hooks/useDismissedThreadStatusKeys";
@@ -22,6 +22,7 @@ import {
 import { useStore } from "../store";
 import { buildNotchIslandSnapshot } from "./buildNotchIslandSnapshot";
 import { NotchIslandChatBridge } from "./NotchIslandChatBridge";
+import { useThrottledPublish } from "../hooks/useThrottledPublish";
 
 /** Streaming updates change the grouping often; the island only needs a few frames a second. */
 const PUBLISH_INTERVAL_MS = 250;
@@ -43,7 +44,7 @@ function providerGlyphMarkup(provider: string): string | null {
   const Glyph = (PROVIDER_GLYPHS as Record<string, (typeof PROVIDER_GLYPHS)["codex"]>)[provider];
   const markup =
     Glyph && !GLYPHS_WITHOUT_ISLAND_ICON.has(provider)
-      ? renderToStaticMarkup(<Glyph width={32} height={32} aria-hidden />).replaceAll(
+      ? renderStaticMarkup(<Glyph width={32} height={32} aria-hidden />).replaceAll(
           "currentColor",
           ISLAND_GLYPH_INK,
         )
@@ -58,12 +59,6 @@ export function NotchIslandPublisher() {
 }
 
 function NotchIslandPublisherRuntime() {
-  const { settings } = useAppSettings();
-  const projects = useStore((store) => store.projects);
-  const dismissedStatusKeys = useDismissedThreadStatusKeys();
-  const { visibleNonGroupThreads } = useActivityThreads({
-    hideAutomationRunThreads: !settings.showAutomationRunThreads,
-  });
   const client = useQueryClient();
   const altoAccess = useNotchIslandAltoAccess(true);
 
@@ -74,6 +69,21 @@ function NotchIslandPublisherRuntime() {
       .then(() => client.invalidateQueries({ queryKey: islandKey }))
       .catch(() => {});
   }, [altoAccess, client]);
+
+  if (altoAccess !== true) {
+    return null;
+  }
+
+  return <NotchIslandEntitledPublisher />;
+}
+
+function NotchIslandEntitledPublisher() {
+  const { settings } = useAppSettings();
+  const projects = useStore((store) => store.projects);
+  const dismissedStatusKeys = useDismissedThreadStatusKeys();
+  const { visibleNonGroupThreads } = useActivityThreads({
+    hideAutomationRunThreads: !settings.showAutomationRunThreads,
+  });
 
   const snapshot = useMemo<DesktopNotchIslandSnapshot>(() => {
     const projectById = new Map(projects.map((project) => [project.id as string, project]));
@@ -90,34 +100,11 @@ function NotchIslandPublisherRuntime() {
     return { ...base, icons };
   }, [dismissedStatusKeys, projects, visibleNonGroupThreads]);
 
-  const lastSentRef = useRef<string | null>(null);
-  const pendingRef = useRef<DesktopNotchIslandSnapshot>(snapshot);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    pendingRef.current = snapshot;
-    if (timerRef.current) return;
-    const publish = () => {
-      timerRef.current = null;
-      const next = pendingRef.current;
-      const serialized = JSON.stringify(next);
-      if (serialized === lastSentRef.current) return;
-      lastSentRef.current = serialized;
-      window.desktopBridge?.notchIsland?.publishSnapshot(next);
-    };
-    if (lastSentRef.current === null) {
-      publish();
-      return;
-    }
-    timerRef.current = setTimeout(publish, PUBLISH_INTERVAL_MS);
-  }, [snapshot]);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    [],
-  );
+  useThrottledPublish(snapshot, PUBLISH_INTERVAL_MS, publishSnapshot);
 
   return <NotchIslandChatBridge rows={snapshot.rows} />;
+}
+
+function publishSnapshot(snapshot: DesktopNotchIslandSnapshot): void {
+  window.desktopBridge?.notchIsland?.publishSnapshot(snapshot);
 }

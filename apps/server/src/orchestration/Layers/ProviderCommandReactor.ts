@@ -17,6 +17,7 @@ import { makeKeyedLock } from "../../provider/keyedLock.ts";
 import { reportReliabilityIssue } from "../../reliability";
 
 import {
+  CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
   PROVIDER_CONTEXT_LIFECYCLE_ACTIVITY_KIND,
   PROVIDER_HANDOFF_ACTIVITY_KIND,
   PROVIDER_HANDOFF_FAILED_ACTIVITY_KIND,
@@ -89,7 +90,10 @@ import { assessClaudeCache } from "@synara/shared/claudeCache";
 import { claudeCacheForModel } from "../../provider/claudeCacheObservation.ts";
 import { providerSupportsNativeTurnSteering } from "@synara/shared/providerMetadata";
 import { gatewayWakeOperationId } from "../../agentGateway/gatewayWake.ts";
-import { MATE_DELEGATION_STOP_COMMAND_PREFIX } from "../commandInvariants.ts";
+import {
+  MATE_DELEGATION_STOP_COMMAND_PREFIX,
+  checkpointRevertInProgressDetail,
+} from "../commandInvariants.ts";
 import { resolveExecutionWorkingDirectory, resolveWslWorkspace } from "@synara/shared/wslBridge";
 import {
   formatProviderDeliveryBlockDetail,
@@ -1372,7 +1376,7 @@ const make = Effect.gen(function* () {
   });
   const editResendTurnStartKeys = new Set<string>();
   const quarantinedThreads = new Set<string>();
-  const drainingQueuedTurns = new Set<string>();
+  const drainingQueuedTurns = new Map<string, Deferred.Deferred<void>>();
   type BlockedGoalContinuation = Pick<
     Extract<ProviderIntentEvent, { type: "thread.goal-continuation-requested" }>["payload"],
     "goalStartedAt" | "trigger" | "sourceTurnId"
@@ -2973,6 +2977,26 @@ const make = Effect.gen(function* () {
       const computerControlChanged =
         requestedComputerControl !== undefined &&
         requestedComputerControl !== previousComputerControl;
+      // Both CLIs read this at launch. Defer the restart while the session owns work.
+      const compactionChanged =
+        (currentProvider === "codex" || currentProvider === "claudeAgent") &&
+        (reusableSession.backgroundCompactionEnabled === true) !==
+          settings.backgroundCompactionEnabled;
+      const canRestartForCompaction =
+        compactionChanged &&
+        reusableSession.resumeCursor != null &&
+        reusableSession.status === "ready" &&
+        reusableSession.activeTurnId == null &&
+        !(
+          providerService.hasLiveRuntimeTasks &&
+          (yield* providerService.hasLiveRuntimeTasks({ threadId }))
+        );
+      const pendingForCompaction = canRestartForCompaction
+        ? yield* pendingInteractions.getPendingCountsByThreadId({ threadId })
+        : undefined;
+      const restartForCompaction =
+        pendingForCompaction?.pendingApprovalCount === 0 &&
+        pendingForCompaction.pendingUserInputCount === 0;
       const previousProviderOptions = threadProviderOptions.get(threadId);
       const providerOptionsChanged = shouldRestartForProviderOptionsChange({
         requestedProvider: desiredRoutedModelSelection.provider,
@@ -2988,6 +3012,7 @@ const make = Effect.gen(function* () {
         !providerInstanceChanged &&
         !shouldRestartForModelChange &&
         !shouldRestartForModelSelectionChange &&
+        !restartForCompaction &&
         !computerControlChanged &&
         !autoApproveSynaraToolsChanged &&
         !providerOptionsChanged
@@ -3064,6 +3089,7 @@ const make = Effect.gen(function* () {
         shouldRestartForModelChange,
         shouldRestartForModelSelectionChange,
         computerControlChanged,
+        restartForCompaction,
         providerOptionsChanged,
         hasResumeCursor: resumeCursor !== undefined,
       });
@@ -4297,13 +4323,21 @@ const make = Effect.gen(function* () {
             providerWorkspaceCwd,
           )
         : effect;
+    const claudeChat = selectedProvider === "claudeAgent" ? interactiveChat : undefined;
+    const usePreparedClaudeCompaction =
+      claudeChat &&
+      input.dispatchMode !== "steer" &&
+      !input.acceptedCacheReview &&
+      !input.claudeCompactionCancellation &&
+      !input.messageText.trimStart().startsWith("/");
     const claudeDispatchOptions =
-      input.claudeCompactionCancellation || (interactiveChat && selectedProvider === "claudeAgent")
+      input.claudeCompactionCancellation || claudeChat
         ? {
             ...(input.claudeCompactionCancellation
               ? { claudeCompactionCancellation: input.claudeCompactionCancellation }
               : {}),
-            ...(interactiveChat && selectedProvider === "claudeAgent" ? { interactiveChat } : {}),
+            ...(claudeChat ? { interactiveChat: claudeChat } : {}),
+            ...(usePreparedClaudeCompaction ? { usePreparedClaudeCompaction: true as const } : {}),
           }
         : undefined;
     const sendQueuedProviderTurn = (messageText: string | undefined) =>
@@ -6327,9 +6361,12 @@ const make = Effect.gen(function* () {
     ) {
       return;
     }
-    drainingQueuedTurns.add(threadId);
+    const drained = Deferred.makeUnsafe<void>();
+    drainingQueuedTurns.set(threadId, drained);
+    let continueDrain = false;
     // Effect.ensuring, never a JS finally: fnUntraced generators do not resume to run finally on failure, leaking the in-flight guard.
     yield* Effect.gen(function* () {
+      continueDrain = false;
       const claimed = yield* queuedTurnPromotions.claimNext({
         threadId,
         claimOwner: queuedTurnPromotionOwner,
@@ -6340,6 +6377,7 @@ const make = Effect.gen(function* () {
         return;
       }
       const promotion = claimed.value;
+      let reservation: PendingQueuedDispatch | undefined;
       yield* Effect.gen(function* () {
         const sourceEvent = yield* readOrchestrationEventAtSequence(promotion.queuedEventSequence);
         if (
@@ -6354,15 +6392,15 @@ const make = Effect.gen(function* () {
           );
         }
         const nextQueuedTurn = sourceEvent.payload;
-        pendingQueuedDispatchBySessionThread.set(sessionThreadId, {
-          queuedThreadId: threadId,
-          messageId: nextQueuedTurn.messageId,
-        });
-        yield* orchestrationEngine.dispatch({
+        reservation = { queuedThreadId: threadId, messageId: nextQueuedTurn.messageId };
+        pendingQueuedDispatchBySessionThread.set(sessionThreadId, reservation);
+        const queuedPromotion = {
+          queuedEventSequence: promotion.queuedEventSequence,
+          claimOwner: queuedTurnPromotionOwner,
+        };
+        const baseId = `server:dispatch-queued-turn:${promotion.queuedEventSequence}`;
+        const command = {
           type: "thread.turn.dispatch-queued",
-          commandId: CommandId.makeUnsafe(
-            `server:dispatch-queued-turn:${promotion.queuedEventSequence}`,
-          ),
           threadId,
           messageId: nextQueuedTurn.messageId,
           ...(nextQueuedTurn.modelSelection !== undefined
@@ -6394,23 +6432,62 @@ const make = Effect.gen(function* () {
             ? { sourceProposedPlan: nextQueuedTurn.sourceProposedPlan }
             : {}),
           createdAt: nextQueuedTurn.createdAt,
+        } as const;
+        const dispatch = (commandId: CommandId) =>
+          orchestrationEngine.dispatch({ ...command, commandId }, { queuedPromotion }).pipe(
+            Effect.retry({
+              times: 1,
+              while: (error) =>
+                error instanceof PersistenceSqlError &&
+                error.operation === "QueuedTurnPromotion.markPromoted",
+            }),
+          );
+        // A legacy rejection is immutable. Use one stable successor only after the engine verifies that exact receipt.
+        const result = yield* dispatch(CommandId.makeUnsafe(baseId)).pipe(
+          Effect.catchTag("OrchestrationCommandPreviouslyRejectedError", (error) =>
+            error.detail ===
+            new OrchestrationCommandInvariantError({
+              commandType: "thread.turn.dispatch-queued",
+              detail: checkpointRevertInProgressDetail(threadId),
+            }).message
+              ? dispatch(CommandId.makeUnsafe(`${baseId}:after-revert`))
+              : Effect.fail(error),
+          ),
+        );
+        if (!result.replayedPromotion) return;
+        // Older builds committed the start before marking the promotion. An already delivered start cannot bind this reservation.
+        const delivery = yield* deliveryRepository.getDelivery({
+          consumerName: PROVIDER_COMMAND_REACTOR_CONSUMER,
+          eventSequence: result.sequence,
         });
         const promoted = yield* queuedTurnPromotions.markPromoted({
-          queuedEventSequence: promotion.queuedEventSequence,
-          claimOwner: queuedTurnPromotionOwner,
+          ...queuedPromotion,
           promotedAt: new Date().toISOString(),
         });
-        if (!promoted) {
+        if (!promoted)
           return yield* Effect.fail(
             new Error(
               `Queued turn promotion ${promotion.queuedEventSequence} lost claim ownership.`,
             ),
           );
+        if (Option.isSome(delivery) && delivery.value.state === "succeeded") {
+          const live = yield* resolveLiveProviderTurnId(threadId);
+          if (pendingQueuedDispatchBySessionThread.get(sessionThreadId) !== reservation) return;
+          if (live !== undefined && !reservation.pendingTerminalTurnIds?.has(live)) {
+            reservation.releaseOnTurnId = live;
+          } else {
+            pendingQueuedDispatchBySessionThread.delete(sessionThreadId);
+            continueDrain = true;
+          }
         }
       }).pipe(
         Effect.onError(() =>
           Effect.all([
-            Effect.sync(() => pendingQueuedDispatchBySessionThread.delete(sessionThreadId)),
+            Effect.sync(() => {
+              if (pendingQueuedDispatchBySessionThread.get(sessionThreadId) === reservation) {
+                pendingQueuedDispatchBySessionThread.delete(sessionThreadId);
+              }
+            }),
             queuedTurnPromotions
               .releaseClaim({
                 queuedEventSequence: promotion.queuedEventSequence,
@@ -6420,8 +6497,22 @@ const make = Effect.gen(function* () {
               .pipe(Effect.ignore),
           ]).pipe(Effect.asVoid),
         ),
+        Effect.catchIf(
+          (error) =>
+            error instanceof OrchestrationCommandInvariantError &&
+            error.detail === checkpointRevertInProgressDetail(threadId),
+          () => Effect.void,
+        ),
       );
-    }).pipe(Effect.ensuring(Effect.sync(() => drainingQueuedTurns.delete(threadId))));
+    }).pipe(
+      Effect.repeat({ while: () => continueDrain }),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (drainingQueuedTurns.get(threadId) === drained) drainingQueuedTurns.delete(threadId);
+          yield* Deferred.succeed(drained, undefined);
+        }),
+      ),
+    );
   });
 
   const drainQueuedTurnsForSession = Effect.fnUntraced(function* (threadId: ThreadId) {
@@ -9129,18 +9220,23 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const recoverQueuedTurnAfterDeliverySafely = (
-    event: Extract<ProviderIntentEvent, { type: "thread.turn-queued" }>,
+  const recoverQueuedTurnSafely = (
+    event: Extract<OrchestrationEvent, { type: "thread.turn-queued" | "thread.activity-appended" }>,
   ) =>
     Effect.gen(function* () {
-      const delivery = yield* deliveryRepository.getDelivery({
-        consumerName: PROVIDER_COMMAND_REACTOR_CONSUMER,
-        eventSequence: event.sequence,
-      });
-      if (Option.isNone(delivery) || delivery.value.state !== "succeeded") {
-        return;
+      if (event.type === "thread.turn-queued") {
+        const delivery = yield* deliveryRepository.getDelivery({
+          consumerName: PROVIDER_COMMAND_REACTOR_CONSUMER,
+          eventSequence: event.sequence,
+        });
+        if (Option.isNone(delivery) || delivery.value.state !== "succeeded") return;
+      } else {
+        // The failure can arrive while a rejected promotion still owns the claim.
+        const draining = drainingQueuedTurns.get(event.payload.threadId);
+        if (draining) yield* Deferred.await(draining);
+        if (!(yield* queuedTurnPromotions.listPendingThreadIds).includes(event.payload.threadId))
+          return;
       }
-      // Recheck after delivery settlement: the provider turn may have settled between the decider's stale running check and the enqueue.
       yield* recoverQueuedTurnPromotionsForThread(event.payload.threadId);
     }).pipe(
       Effect.catchCause((cause) => {
@@ -10182,7 +10278,7 @@ const make = Effect.gen(function* () {
       if (yield* skipUnavailableProviderOwner(event)) return;
       yield* processClaimedProviderIntent(event);
       if (event.type === "thread.turn-queued") {
-        yield* recoverQueuedTurnAfterDeliverySafely(event);
+        yield* recoverQueuedTurnSafely(event);
       }
       if (
         event.type === "thread.claude-cache-response-requested" &&
@@ -11091,7 +11187,16 @@ const make = Effect.gen(function* () {
       ),
       stopAfterSourceFailure,
     );
-    yield* Stream.runForEach(liveEvents, admitOrderedEvent).pipe(
+    yield* Stream.runForEach(liveEvents, (event) => {
+      if (
+        event.type !== "thread.activity-appended" ||
+        event.payload.activity.kind !== CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND
+      )
+        return admitOrderedEvent(event);
+      return admitOrderedEvent(event).pipe(
+        Effect.andThen(recoverQueuedTurnSafely(event).pipe(Effect.forkIn(providerIntentScope))),
+      );
+    }).pipe(
       Effect.raceFirst(failOnSourceError),
       Effect.catchCause((cause) =>
         Effect.logError("provider command durable source stopped", {

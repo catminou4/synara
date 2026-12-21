@@ -94,6 +94,7 @@ import {
   buildCodexAppServerArgs,
   buildCodexProcessLaunchContext,
   buildCodexProcessEnv,
+  codexBackgroundCompactionArgs,
   CodexPreparedHomeFileSnapshotError,
   prepareCodexAuthTracking,
   readCodexAuthFingerprintAsync,
@@ -103,12 +104,19 @@ import {
 } from "./codexProcessEnv.ts";
 import type {
   ProviderAdapterForkThreadInput,
+  ProviderCompactionOptions,
   ProviderContinuationLaunchRequirements,
 } from "./provider/Services/ProviderAdapter.ts";
-import { stageCodexImportRollout } from "./provider/codexImportRollout.ts";
+import {
+  publishCodexImportLineage,
+  stageCodexImportRollout,
+} from "./provider/codexImportRollout.ts";
 import { withoutProviderCredentialEnvironment } from "./providerChildEnvironment.ts";
 import { resolveCodexServiceTier } from "./codexServiceTier.ts";
-import { classifyTerminalTurnApplicability } from "./provider/terminalTurnApplicability.ts";
+import {
+  classifyTerminalTurnApplicability,
+  isStartedTurnApplicable,
+} from "./provider/terminalTurnApplicability.ts";
 import { assertCodexWorkingDirectoryExists } from "./codexWorkingDirectory.ts";
 import { startEventLoopDeadline } from "./eventLoopDeadline.ts";
 import { executableIdentity, resolveExecutable } from "./executableLookup.ts";
@@ -282,6 +290,7 @@ interface CodexSessionContext {
   authFingerprint?: string;
   discovery?: boolean;
   discoveryKey?: string;
+  ignoresNotifications?: boolean;
 }
 
 function historicalOpenTerminalError(context: CodexSessionContext): Error | undefined {
@@ -393,7 +402,8 @@ export interface CodexAppServerSendTurnInput {
 
 type CodexAppServerReviewTarget = ProviderStartReviewInput["target"];
 
-export interface CodexAppServerStartSessionInput extends ProviderContinuationLaunchRequirements {
+export interface CodexAppServerStartSessionInput
+  extends ProviderContinuationLaunchRequirements, ProviderCompactionOptions {
   readonly autoApproveSynaraTools?: boolean;
   readonly threadId: ThreadId;
   readonly provider?: "codex";
@@ -890,6 +900,7 @@ export function resolveCodexModelForAccount(
 }
 
 function spawnCodexAppServer(input: {
+  readonly compactionArgs?: readonly string[];
   readonly lowerPriority: boolean;
   readonly binaryPath: string;
   readonly cwd: string;
@@ -901,7 +912,12 @@ function spawnCodexAppServer(input: {
   }
   return spawnProcess(
     input.binaryPath,
-    [...buildCodexAppServerArgs(sourceHomePath), "--config", "thread_unload_delay_secs=0"],
+    [
+      ...buildCodexAppServerArgs(sourceHomePath),
+      ...(input.compactionArgs ?? []),
+      "--config",
+      "thread_unload_delay_secs=0",
+    ],
     {
       lowerPriority: input.lowerPriority,
       requireExecutable: true,
@@ -1400,6 +1416,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
       const session: ProviderSession = {
         provider: "codex",
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         ...(input.providerInstanceId ? { providerInstanceId: input.providerInstanceId } : {}),
         status: "connecting",
         runtimeMode: input.runtimeMode,
@@ -1463,6 +1480,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       );
       const launchAuthFingerprint = processLaunch.authFingerprint;
       const child = this.spawnAppServer({
+        compactionArgs: input.backgroundCompactionEnabled
+          ? codexBackgroundCompactionArgs(
+              cliVersion,
+              processLaunch.authTracking.sourceConfigSnapshot,
+            )
+          : [],
         lowerPriority: (await this.runPromise(providerProcessPriorityEnabled)) as boolean,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
@@ -2482,6 +2505,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const resolvedCwd = input.cwd ?? ensureIsolatedScratchWorkspace(threadId);
       const session: ProviderSession = {
         provider: "codex",
+        ...(input.backgroundCompactionEnabled ? { backgroundCompactionEnabled: true } : {}),
         ...(input.providerInstanceId
           ? { providerInstanceId: input.providerInstanceId }
           : input.modelSelection?.provider === "codex" && input.modelSelection.instanceId
@@ -2515,7 +2539,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         runtimeMode: input.runtimeMode,
         threadOpenMethod: "thread/fork",
       });
-      await this.assertSupportedCodexCliVersion({
+      const cliVersion = await this.assertSupportedCodexCliVersion({
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
         ...(minimumVersion
@@ -2544,6 +2568,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       const lowerPriority = (await this.runPromise(providerProcessPriorityEnabled)) as boolean;
       signal?.throwIfAborted();
       const child = this.spawnAppServer({
+        compactionArgs: input.backgroundCompactionEnabled
+          ? codexBackgroundCompactionArgs(
+              cliVersion,
+              processLaunch.authTracking.sourceConfigSnapshot,
+            )
+          : [],
         lowerPriority,
         binaryPath: codexBinaryPath,
         cwd: resolvedCwd,
@@ -2607,14 +2637,30 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       if (serviceTier !== undefined) context.serviceTier = serviceTier;
       signal?.throwIfAborted();
       let lastTurnId: TurnId | undefined;
+      const paginatedImport = snapshot !== undefined && snapshot.lineage.length > 0;
+      const publishedSource =
+        snapshot && paginatedImport
+          ? await this.readPublishedImportTurns(snapshot, input.codexImportHome!, resolvedCwd, {
+              ...normalizedCodexOptions,
+              expectedCodexContinuationGeneration: input.expectedCodexContinuationGeneration,
+            })
+          : undefined;
+      signal?.throwIfAborted();
       if (input.requireCompletedSource) {
-        const source = snapshot
-          ? await this.readStagedImportTurns(
-              snapshot.home,
-              resolveExecutable(codexBinaryPath, { env: processLaunch.env }) ?? codexBinaryPath,
-              sourceProviderThreadId,
-            )
-          : await this.readImportTurnsPage(context, sourceProviderThreadId, undefined, "notLoaded");
+        const source =
+          publishedSource ??
+          (snapshot
+            ? await this.readStagedImportTurns(
+                snapshot.home,
+                resolveExecutable(codexBinaryPath, { env: processLaunch.env }) ?? codexBinaryPath,
+                sourceProviderThreadId,
+              )
+            : await this.readImportTurnsPage(
+                context,
+                sourceProviderThreadId,
+                undefined,
+                "notLoaded",
+              ));
         const lastTurn = source.turns.at(-1);
         const completedAt = lastTurn?.completedAt;
         const hasCompletionDate =
@@ -2637,7 +2683,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           ? { config: await this.gatewayThreadConfig(context, gatewaySessionLease.connection) }
           : {}),
         threadId: sourceProviderThreadId,
-        ...(snapshot ? { path: snapshot.snapshotPath } : {}),
+        ...(snapshot && !paginatedImport ? { path: snapshot.snapshotPath } : {}),
         excludeTurns: true,
         deferGoalContinuation: true,
         ...(lastTurnId !== undefined ? { lastTurnId } : {}),
@@ -2724,6 +2770,42 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         codexAuthFingerprintForOptions(options),
       );
       return await this.readImportTurnsPage(reader, threadId, undefined, "notLoaded");
+    } finally {
+      await this.stopDiscoverySession(key);
+    }
+  }
+
+  /** Codex resolves a paginated fork inside its own store and lists a copied rollout only after a fork has indexed it, oldest first; these indexing forks are never written. */
+  private async readPublishedImportTurns(
+    snapshot: Awaited<ReturnType<typeof stageCodexImportRollout>>,
+    importHome: string,
+    cwd: string,
+    options: CodexDiscoveryOptions,
+  ) {
+    await publishCodexImportLineage(snapshot, importHome);
+    const key = randomUUID();
+    try {
+      const reader = await this.createDiscoverySession(
+        key,
+        cwd,
+        options,
+        codexAuthFingerprintForOptions(options),
+      );
+      reader.ignoresNotifications = true;
+      for (const { threadId } of snapshot.lineage) {
+        await this.sendRequest(reader, "thread/fork", {
+          threadId,
+          ephemeral: true,
+          excludeTurns: true,
+          cwd,
+        });
+      }
+      return await this.readImportTurnsPage(
+        reader,
+        snapshot.lineage.at(-1)!.threadId,
+        undefined,
+        "notLoaded",
+      );
     } finally {
       await this.stopDiscoverySession(key);
     }
@@ -4401,6 +4483,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     notification: JsonRpcNotification,
     rawLine?: string,
   ): void {
+    if (context.ignoresNotifications) return;
     const configSummary =
       notification.method === "configWarning"
         ? this.readString(notification.params, "summary")
@@ -4487,6 +4570,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         notification.method === "turn/aborted" ||
         isTerminalError);
     let alreadySettled = false;
+    let reviewContinuationOf: TurnId | undefined;
     if (
       !isChildConversation &&
       rawRoute.turnId &&
@@ -4502,6 +4586,11 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       if (notification.method === "turn/started") {
         if (previous !== undefined) return;
         setRecentCacheEntry(recent, rawRoute.turnId, null, CODEX_RECENT_PARENT_TURNS);
+        const activeTurnId = context.session.activeTurnId;
+        if (!isStartedTurnApplicable({ activeTurnId, eventTurnId: rawRoute.turnId })) {
+          if (!activeTurnId || !context.reviewTurnIds.has(activeTurnId)) return;
+          reviewContinuationOf = activeTurnId;
+        }
       } else if (notification.method === "error") {
         if (!alreadySettled) {
           setRecentCacheEntry(recent, rawRoute.turnId, "error", CODEX_RECENT_PARENT_TURNS);
@@ -4552,6 +4641,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         : {}),
       method: notification.method,
       ...(rawRoute.turnId ? { turnId: rawRoute.turnId } : {}),
+      ...(reviewContinuationOf ? { reviewContinuationOf } : {}),
       ...(childParentTurnId ? { parentTurnId: childParentTurnId } : {}),
       ...(rawRoute.itemId ? { itemId: rawRoute.itemId } : {}),
       ...(providerThreadId ? { providerThreadId } : {}),
@@ -4590,20 +4680,16 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     }
 
     if (notification.method === "turn/started") {
-      if (isChildConversation) {
+      const turnId = rawRoute.turnId;
+      if (isChildConversation || !turnId) {
         return;
       }
       this.clearTaskCompleteFallback(context);
-      const turnId = toTurnId(this.readString(this.readObject(notification.params)?.turn, "id"));
-      if (
-        turnId !== undefined &&
-        context.session.activeTurnId !== undefined &&
-        context.reviewTurnIds.has(context.session.activeTurnId)
-      ) {
+      if (reviewContinuationOf !== undefined) {
         context.reviewTurnIds.add(turnId);
         log.info("[codex-review] extending tracked review turn set on turn/started", {
           threadId: context.session.threadId,
-          previousTurnId: context.session.activeTurnId,
+          previousTurnId: reviewContinuationOf,
           nextTurnId: turnId,
         });
       }

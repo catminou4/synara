@@ -233,6 +233,7 @@ import {
   managedWorktreeSnapshotsDir,
   pruneProjectedArchivedManagedWorktrees,
 } from "./managedWorktrees";
+import { makeStorageUsage } from "./storageUsage";
 import {
   attachmentPrincipalForSession,
   CurrentManagedAttachmentPrincipal,
@@ -289,7 +290,11 @@ import { isLoopbackHost, isWildcardHost } from "./startupAccess";
 import { TerminalManager } from "./terminal/Services/Manager";
 import { TerminalThreadTitleTracker } from "./terminal/terminalThreadTitleTracker";
 import { resolveOutOfRootFileReference } from "./workspace/outOfRootFileReference";
-import { listLocalPreviewWorktreeRoots } from "./workspace/localPreviewWorktrees";
+import {
+  isLinkedWorktreeOf,
+  listLocalPreviewWorktreeRoots,
+} from "./workspace/localPreviewWorktrees";
+import { makeWorktreeSetupRuns } from "./worktreeSetup";
 import { watchWorkspaceFile } from "./workspaceFileChanges";
 import { WorkspaceEntries } from "./workspace/Services/WorkspaceEntries";
 import {
@@ -605,6 +610,9 @@ function isShellRelevantEvent(event: OrchestrationEvent): boolean {
   );
 }
 
+// Just under the client's 60-second request deadline: deleting a large node_modules outlasts Git's default limit.
+const MANUAL_WORKTREE_REMOVAL_TIMEOUT_MS = 55_000;
+
 const makeWsRpcHandlersLayer = () =>
   AdmittedWsFeatureRpcGroup.toLayer(
     Effect.gen(function* () {
@@ -650,8 +658,16 @@ const makeWsRpcHandlersLayer = () =>
         );
         return editorLanguagesPromise;
       };
-      const editorDebug = new EditorDebugService(config.stateDir);
-      yield* Effect.addFinalizer(() => Effect.promise(() => editorDebug.dispose()));
+      const worktreeSetupRuns = makeWorktreeSetupRuns();
+      yield* Effect.addFinalizer(() => Effect.promise(() => worktreeSetupRuns.stopAll()));
+      let editorDebugInstance: EditorDebugService | null = null;
+      const getEditorDebug = (): EditorDebugService => {
+        editorDebugInstance ??= new EditorDebugService(config.stateDir);
+        return editorDebugInstance;
+      };
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => editorDebugInstance?.dispose() ?? Promise.resolve()),
+      );
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           editorLanguagesDisposed = true;
@@ -1410,6 +1426,26 @@ const makeWsRpcHandlersLayer = () =>
           ),
         ),
       );
+      const storageUsage = yield* makeStorageUsage({
+        config,
+        git,
+        listWorktrees: pruneManagedWorktrees,
+        readOwners: Effect.all({
+          threads: projectionReadModelQuery.listManagedWorktreeThreads(),
+          shell: projectionReadModelQuery.getShellSnapshot(),
+        }).pipe(
+          Effect.map(({ threads, shell }) => ({
+            threads,
+            activeDirectories: [
+              ...shell.projects.map((project) => project.workspaceRoot),
+              ...shell.threads.flatMap((thread) =>
+                thread.archivedAt ? [] : (thread.workingDirectory ?? []),
+              ),
+            ],
+          })),
+        ),
+        stopWorktreeSetup: worktreeSetupRuns.stop,
+      });
       const getOrchestrationHighWaterSequence = orchestrationEngine.getEventHighWaterSequence.pipe(
         Effect.mapError((cause) =>
           toWsRpcError(cause, "Failed to capture orchestration high-water sequence"),
@@ -2346,7 +2382,8 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen((cwd) =>
               rpcEffect(
                 Effect.tryPromise({
-                  try: (signal) => editorDebug.start(String(clientId), { ...input, cwd }, signal),
+                  try: (signal) =>
+                    getEditorDebug().start(String(clientId), { ...input, cwd }, signal),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug launch failed."),
                 }),
@@ -2360,7 +2397,7 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen(() =>
               rpcEffect(
                 Effect.tryPromise({
-                  try: () => editorDebug.action(String(clientId), input),
+                  try: () => getEditorDebug().action(String(clientId), input),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug command failed."),
                 }),
@@ -2374,7 +2411,7 @@ const makeWsRpcHandlersLayer = () =>
             Effect.andThen(() =>
               rpcEffect(
                 Effect.try({
-                  try: () => editorDebug.poll(String(clientId), input.sessionId, input.after),
+                  try: () => getEditorDebug().poll(String(clientId), input.sessionId, input.after),
                   catch: (cause) =>
                     cause instanceof Error ? cause : new Error("Debug session is unavailable."),
                 }),
@@ -2723,13 +2760,15 @@ const makeWsRpcHandlersLayer = () =>
               git.withMutation(
                 input.cwd,
                 validateArchiveWorktreeRemoval(input).pipe(
+                  Effect.andThen(Effect.promise(() => worktreeSetupRuns.stop(input.path))),
                   Effect.andThen(
                     git.removeWorktree(
                       input.archiveCleanup
                         ? { ...input, force: false, reclaimTemporaryBranch: false }
-                        : input,
+                        : { ...input, timeoutMs: MANUAL_WORKTREE_REMOVAL_TIMEOUT_MS },
                     ),
                   ),
+                  Effect.tap(() => Effect.sync(() => storageUsage.forgetWorktree(input.path))),
                   Effect.tap(() =>
                     isManagedWorktreePathCanonical({
                       worktreesDir: config.worktreesDir,
@@ -2756,6 +2795,34 @@ const makeWsRpcHandlersLayer = () =>
               ),
             ),
             "Failed to remove worktree",
+          ),
+        [WS_METHODS.gitRunWorktreeSetup]: (input) =>
+          rpcEffect(
+            Effect.gen(function* () {
+              const project = yield* projectionReadModelQuery.getProjectShellById(input.projectId);
+              if (Option.isNone(project)) {
+                return yield* new WsRpcError({ message: "Project was not found." });
+              }
+              const { workspaceRoot, scripts } = project.value;
+              const isLinkedWorktree = yield* isLinkedWorktreeOf(
+                workspaceRoot,
+                input.worktreePath,
+              ).pipe(Effect.provideService(GitCore, git));
+              if (!isLinkedWorktree) {
+                return yield* new WsRpcError({
+                  message: "Setup actions only run in the project's own worktrees.",
+                });
+              }
+              // No abort signal: the run outlives a caller that disconnects. Removing the worktree stops it.
+              return yield* Effect.promise(() =>
+                worktreeSetupRuns.run({
+                  scripts,
+                  projectRoot: workspaceRoot,
+                  worktreePath: input.worktreePath,
+                }),
+              );
+            }),
+            "Failed to run the worktree setup action",
           ),
         [WS_METHODS.gitCreateBranch]: (input) =>
           rpcEffect(
@@ -2962,6 +3029,17 @@ const makeWsRpcHandlersLayer = () =>
           rpcEffect(
             pruneManagedWorktrees.pipe(Effect.map((worktrees) => ({ worktrees }))),
             "Failed to list managed worktrees",
+          ),
+        [WS_METHODS.serverGetStorageUsage]: (input) =>
+          rpcEffect(storageUsage.read(input), "Failed to read storage usage"),
+        [WS_METHODS.serverGetWorktreeFolders]: (input) =>
+          rpcEffect(storageUsage.readFolders(input.path), "Failed to read the worktree's folders"),
+        [WS_METHODS.serverCleanStorage]: (input) =>
+          rpcEffect(
+            (input.target === "logs" ? requireWsOwnerSession : Effect.void).pipe(
+              Effect.andThen(storageUsage.clean(input)),
+            ),
+            "Failed to clean up storage",
           ),
         [WS_METHODS.serverPreviewWebsite]: (input) =>
           rpcEffect(
